@@ -5,7 +5,7 @@ A股历史复盘系统 - Web可视化界面
 
 import streamlit as st
 import pandas as pd
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import time as time_module
 from pathlib import Path
 import sys
@@ -14,6 +14,7 @@ import sys
 sys.path.append(str(Path(__file__).parent))
 
 from replay_engine import ReplayEngine
+from replay_cache import stamp
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sector_analysis import render_sector_analysis, render_sector_heatmap, render_rapid_rise_sectors, render_sector_detail_view
@@ -29,27 +30,18 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# 自定义样式
-st.markdown("""
-<style>
-    div[data-testid="stMetric"], .stMetric {
-        background-color: rgba(255, 255, 255, 0.05);
-        padding: 10px;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-    }
-    .big-font {
-        font-size: 24px !important;
-        font-weight: bold;
-    }
-    .gain {
-        color: #ff4444;
-    }
-    .loss {
-        color: #00aa00;
-    }
-</style>
-""", unsafe_allow_html=True)
+st.markdown(Path(__file__).with_name("dashboard.css").read_text(encoding="utf8"), unsafe_allow_html=True)
+
+
+def market_summary(stats):
+    fields = [('成交个股','total_stocks',''), ('上涨','up_count','up'), ('涨停','limit_up_count','up'),
+              ('平盘','flat_count',''), ('下跌','down_count','down'), ('跌停','limit_down_count','down')]
+    cells = ''.join(f'<div><small>{label}</small><strong class="{tone}">{stats[key]:,}</strong></div>'
+                    for label, key, tone in fields)
+    bar = ''.join(f'<i class="{tone}" style="flex:{stats[key]}" title="{label} {stats[key]}"></i>'
+                  for label, key, tone in (fields[1], fields[3], fields[4]) if stats[key])
+    st.markdown(f'<div class="market">{cells}</div><div class="bar" aria-label="上涨、平盘、下跌占比">{bar}</div>',
+                unsafe_allow_html=True)
 
 
 def format_pct_change(value):
@@ -62,9 +54,17 @@ def format_pct_change(value):
         return f'{value:.2f}%'
 
 
-@st.fragment(run_every="0.5s")
+REFRESH_SECONDS = 3
+
+
+def set_playback(playing):
+    st.session_state.auto_refresh = playing
+    st.session_state.play_clock = time_module.monotonic()
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
 def auto_refresh_display(engine, current_date, start_time, end_time, 
-                         replay_speed_multiplier, top_n_stocks, top_n_sectors,
+                         replay_speed_multiplier, top_n_sectors,
                          rapid_rise_window, rapid_rise_threshold):
     """
     自动刷新的数据展示区域（使用 fragment 实现局部刷新）
@@ -85,17 +85,15 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
     # 只有在自动刷新开启时才推进时间
     if st.session_state.get('auto_refresh', False):
         if st.session_state.replay_time < end_datetime:
-            # 改进：由于刷新率提高到了 0.5s，每次推进的时间应该是 (倍速 * 0.5) 秒
-            # 使用 milliseconds 避免浮点数精度问题
-            increment_ms = int(replay_speed_multiplier * 500)
-            new_time = st.session_state.replay_time + pd.Timedelta(milliseconds=increment_ms)
-            
-            # 跳过午休时间 (11:30-13:00)
-            if new_time.time() >= time(11, 30) and new_time.time() < time(13, 0):
-                # 如果推进后进入午休时间，直接跳到 13:00
-                if st.session_state.replay_time.time() < time(11, 30):
-                    new_time = datetime.combine(current_date, time(13, 0))
-            
+            # Use elapsed time so sorting and other widget reruns do not add a full tick.
+            clock = time_module.monotonic()
+            elapsed = clock - st.session_state.get('play_clock', clock)
+            seconds = int(elapsed * replay_speed_multiplier)
+            st.session_state.play_clock = clock - (elapsed - seconds / replay_speed_multiplier)
+            new_time = st.session_state.replay_time + pd.Timedelta(seconds=seconds)
+            if st.session_state.replay_time.time() < time(11, 30) <= new_time.time():
+                new_time += pd.Timedelta(minutes=90)
+
             # 修正：确保不超过结束时间 (15:00)，如果到达结束时间则停止自动刷新
             if new_time >= end_datetime:
                 new_time = end_datetime
@@ -105,12 +103,14 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
     
     current_time = st.session_state.replay_time
     
-    # 显示当前时间
+    playing = st.session_state.get("auto_refresh", False)
+    state = "回放中" if playing else "已暂停"
+    weekday = "一二三四五六日"[current_date.weekday()]
     st.markdown(
-        f"<h2 style='text-align: center;'>⏰ {current_time.strftime('%H:%M:%S')}</h2>",
-        unsafe_allow_html=True
-    )
-    
+        f'<div class="headline"><div><strong>行情复盘</strong><span>{current_date:%Y-%m-%d}　周{weekday}</span></div>'
+        f'<div><em class="{"live" if playing else ""}">{state} · {replay_speed_multiplier}×</em>'
+        f'<time>{current_time:%H:%M:%S}</time></div></div>', unsafe_allow_html=True)
+
     # 时间轴滑块（手动定位）
     start_datetime = datetime.combine(current_date, start_time)
     if hasattr(engine, 'data_start_time') and engine.data_start_time:
@@ -122,8 +122,9 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
     if slider_value > end_datetime: slider_value = end_datetime
 
     # 创建滑块和控制按钮
-    col_slider, col_btn_play, col_btn_reset, col_time = st.columns([6, 0.8, 0.8, 1.2])
-    
+    with st.container(key="transport"):
+        col_slider, col_btn_play, col_btn_reset = st.columns([8, 1, 1], vertical_alignment="center")
+
     # 确保时间类型统一为 python datetime (避免 pandas Timestamp 导致的 streamlit 错误)
     def to_pydatetime(dt):
         if hasattr(dt, 'to_pydatetime'):
@@ -150,25 +151,19 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
         # 根据状态显示不同的按钮
         is_playing = st.session_state.get('auto_refresh', False)
         if is_playing:
-            if st.button("⏸️", help="暂停", width="stretch"):
-                st.session_state.auto_refresh = False
+            st.button("暂停", type="primary", help="暂停", width="stretch", on_click=set_playback, args=(False,))
         else:
-            if st.button("▶️", help="播放", width="stretch"):
-                st.session_state.auto_refresh = True
+            st.button("播放", type="primary", help="播放", width="stretch", on_click=set_playback, args=(True,))
 
     with col_btn_reset:
-        if st.button("🔄", help="重置", width="stretch"):
+        if st.button("重置", help="重置", width="stretch"):
             if 'replay_time' in st.session_state:
                 del st.session_state.replay_time
             st.session_state.auto_refresh = False
 
-    with col_time:
-        # 垂直居中对齐时间
-        st.markdown(f"<div style='line-height: 2.2;'>⏱️ {new_replay_time.strftime('%H:%M:%S')}</div>", unsafe_allow_html=True)
-    
     # 如果用户拖动了滑块，更新时间
     if new_replay_time != slider_value:
-        st.session_state.replay_time = new_replay_time
+        current_time = st.session_state.replay_time = new_replay_time
         st.session_state.auto_refresh = False  # 拖动时自动暂停
     
     # 获取快照
@@ -180,109 +175,23 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
         return
     # ----------------------------------------
     
-    # 显示市场统计 - 使用自定义样式确保文字清晰
-    col1, col2, col3, col4, col5, col6 = st.columns(6)
-    
-    with col1:
-        st.markdown(
-            """
-            <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 20px; border-radius: 10px; text-align: center; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);">
-                <p style="color: rgba(255, 255, 255, 0.9); font-size: 14px; margin: 0 0 8px 0; font-weight: 500;">总股票数</p>
-                <p style="color: #FFFFFF; font-size: 32px; margin: 0; font-weight: bold; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);">{}</p>
-            </div>
-            """.format(snapshot['stats']['total_stocks']),
-            unsafe_allow_html=True
-        )
-    with col2:
-        st.markdown(
-            """
-            <div style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); padding: 20px; border-radius: 10px; text-align: center; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);">
-                <p style="color: rgba(255, 255, 255, 0.9); font-size: 14px; margin: 0 0 8px 0; font-weight: 500;">上涨</p>
-                <p style="color: #FFFFFF; font-size: 32px; margin: 0; font-weight: bold; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);">{}</p>
-            </div>
-            """.format(snapshot['stats']['up_count']),
-            unsafe_allow_html=True
-        )
-    with col3:
-        st.markdown(
-            """
-            <div style="background: linear-gradient(135deg, #ff4b2b 0%, #ff416c 100%); padding: 20px; border-radius: 10px; text-align: center; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);">
-                <p style="color: rgba(255, 255, 255, 0.9); font-size: 14px; margin: 0 0 8px 0; font-weight: 500;">涨停</p>
-                <p style="color: #FFFFFF; font-size: 32px; margin: 0; font-weight: bold; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);">{}</p>
-            </div>
-            """.format(snapshot['stats']['limit_up_count']),
-            unsafe_allow_html=True
-        )
-    with col4:
-        st.markdown(
-            """
-            <div style="background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%); padding: 20px; border-radius: 10px; text-align: center; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);">
-                <p style="color: rgba(255, 255, 255, 0.9); font-size: 14px; margin: 0 0 8px 0; font-weight: 500;">下跌</p>
-                <p style="color: #FFFFFF; font-size: 32px; margin: 0; font-weight: bold; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);">{}</p>
-            </div>
-            """.format(snapshot['stats']['down_count']),
-            unsafe_allow_html=True
-        )
-    with col5:
-        st.markdown(
-            """
-            <div style="background: linear-gradient(135deg, #1d976c 0%, #34a853 100%); padding: 20px; border-radius: 10px; text-align: center; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);">
-                <p style="color: rgba(255, 255, 255, 0.9); font-size: 14px; margin: 0 0 8px 0; font-weight: 500;">跌停</p>
-                <p style="color: #FFFFFF; font-size: 32px; margin: 0; font-weight: bold; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);">{}</p>
-            </div>
-            """.format(snapshot['stats']['limit_down_count']),
-            unsafe_allow_html=True
-        )
-    with col6:
-        st.markdown(
-            """
-            <div style="background: linear-gradient(135deg, #fa709a 0%, #fee140 100%); padding: 20px; border-radius: 10px; text-align: center; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);">
-                <p style="color: rgba(255, 255, 255, 0.9); font-size: 14px; margin: 0 0 8px 0; font-weight: 500;">平盘</p>
-                <p style="color: #FFFFFF; font-size: 32px; margin: 0; font-weight: bold; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);">{}</p>
-            </div>
-            """.format(snapshot['stats']['flat_count']),
-            unsafe_allow_html=True
-        )
-    
+    market_summary(snapshot['stats'])
+
     # 创建标签页
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "📊 个股排行", 
-        "🏢 板块排行", 
-        "⚡ 异动监控", 
-        "📈 分时图",
-        "🔥 板块热度"
+        "个股排行",
+        "板块排行",
+        "异动监控",
+        "分时图",
+        "板块热度"
     ])
     
     with tab1:
-        st.subheader("📊 个股涨幅排行")
-        stock_rankings = engine.calculate_stock_rankings(snapshot, top_n=6000)
-        
-        if not stock_rankings.empty:
-            # 布局：在表格上方添加排序控制
-            col_ctrl, col_info = st.columns([1, 3])
-            with col_ctrl:
-                # 使用单选框来控制排序，这样刷新时能保持状态
-                sort_mode = st.radio(
-                    "排序模式", 
-                    ["涨幅榜 🔴", "跌幅榜 🟢"], 
-                    horizontal=True,
-                    label_visibility="collapsed"
-                )
-            with col_info:
-                st.info(f"💡 当前查看：{sort_mode}  | 数据实时刷新中...")
-
-            # 根据选择的模式对数据进行排序
-            if "跌幅榜" in sort_mode:
-                # 升序排列（跌幅大的在前）
-                stock_rankings = stock_rankings.sort_values(by='pct_change', ascending=True)
-            else:
-                # 降序排列（涨幅大的在前，默认已经排好，但为了保险再排一次）
-                stock_rankings = stock_rankings.sort_values(by='pct_change', ascending=False)
-
-            # 构造用于显示的 DataFrame
-            # 必须 reset_index，否则 on_select 返回的 row index 可能会与 iloc 不匹配（如果原始 index 不连续）
-            df_display = stock_rankings.copy().reset_index(drop=True)
-            
+        modes = {"涨幅榜": "gain", "跌幅榜": "loss", "涨速榜": "speed"}
+        sort_mode = st.radio("排序模式", list(modes), horizontal=True,
+                             label_visibility="collapsed", key="stock_sort_mode")
+        df_display = engine.stock_leaders(snapshot, modes[sort_mode])
+        if not df_display.empty:
             # 添加排名列（注意：这只是初始排名，用户排序后排名列数字不会变）
             df_display['排名'] = df_display.index + 1
             
@@ -292,23 +201,26 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                 'stock_code': '代码',
                 'price': '价格',
                 'pct_change': '涨跌幅',
+                'speed': '5分钟涨速',
                 'volume': '成交量'
             })
             
             # 只保留需要的列
-            df_show = df_show[['排名', '代码', '名称', '价格', '涨跌幅', '成交量']]
+            df_show = df_show[['排名', '代码', '名称', '价格', '涨跌幅', '5分钟涨速', '成交量']]
             
             # 定义样式函数：红涨绿跌
             def color_change(val):
                 if val > 0:
-                    return 'color: #ff4444'  # 红色
+                    return 'color: #d72c38'  # 红色
                 elif val < 0:
-                    return 'color: #00dd88'  # 绿色
-                return 'color: #e0e0e0'      # 默认灰白
+                    return 'color: #00835b'  # 绿色
+                return 'color: #58677a'      # 默认灰白
             
             # 应用样式
             # 注意：Styler 对象传给 dataframe 后，on_select 返回的索引依然对应原始 DataFrame 的索引
-            styled_df = df_show.style.map(color_change, subset=['涨跌幅'])
+            styled_df = (df_show.style.map(color_change, subset=['涨跌幅', '5分钟涨速'])
+                         .map(lambda n: 'background-color: #fff0f0; color: #c82936' if n <= 3
+                              else 'color: #637187', subset=['排名']))
             
             # 配置列显示格式
             column_config = {
@@ -317,8 +229,9 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                 "名称": st.column_config.TextColumn("名称", width="medium"),
                 # 价格去掉 ¥ 符号
                 "价格": st.column_config.NumberColumn("价格", width="medium", format="%.2f"),
-                "涨跌幅": st.column_config.NumberColumn("涨跌幅", width="medium", format="%.2f%%"),
-                "成交量": st.column_config.NumberColumn("成交量", width="medium", format="%d")
+                "涨跌幅": st.column_config.NumberColumn("涨跌幅", width="medium", format="%+.2f%%"),
+                "5分钟涨速": st.column_config.NumberColumn("5分钟涨速（百分点）", format="%+.2f", help="当前涨跌幅减去 5 个交易分钟前的涨跌幅，跨午休时跳过休市时段。数据不足时从当日首笔成交算起。"),
+                "成交量": st.column_config.NumberColumn("成交量（手）", width="medium", format="localized")
             }
             
             # 显示表格（简化版，不用on_select）
@@ -327,12 +240,13 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                 column_config=column_config,
                 width="stretch",
                 hide_index=True,
-                key="stock_ranking_display"
+                height="content", row_height=34, key="stock_ranking_display"
             )
             
+            st.caption(f"全市场前 20 名 · 每 {REFRESH_SECONDS} 秒刷新 · 涨速按日涨跌幅的变化计算")
         else:
             st.info("暂无数据")
-    
+
     with tab2:
         st.subheader("🏢 板块涨幅排行")
         sector_rankings = engine.calculate_sector_rankings(snapshot, top_n=top_n_sectors)
@@ -356,7 +270,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
             st.info("暂无数据(请确保已加载行业映射文件)")
     
     with tab3:
-        st.subheader("⚡ 异动监控")
+        st.subheader("异动监控")
         
         # 添加异动监控条件设置
         col_filter1, col_filter2, col_filter3, col_filter4 = st.columns(4)
@@ -533,7 +447,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                     display_data = stock_data
                     
                     # 创建标签页：分时图 和 逐笔交易
-                    detail_tab1, detail_tab2 = st.tabs(["📈 分时图", "📋 逐笔交易"])
+                    detail_tab1, detail_tab2 = st.tabs(["分时图", "逐笔交易"])
                     
                     with detail_tab1:
                         # 分时图
@@ -605,7 +519,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                         y_max = real_pre_close * (1 + limit_ratio)
 
                         fig.update_layout(
-                            title=f"{stock_code} {stock_name} - 当前: ¥{current_price:.2f} ({pct_change:+.2f}%)",
+                            title=f"{stock_code} {stock_name} · 收盘 ¥{current_price:.2f} ({pct_change:+.2f}%)",
                             height=450,
                             showlegend=False,
                             hovermode='x unified',
@@ -629,126 +543,16 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                         st.plotly_chart(fig, width="stretch")
                         
                         # 显示统计信息
-                        stat_col1, stat_col2, stat_col3, stat_col4 = st.columns(4)
-                        
-                        with stat_col1:
-                            st.markdown(
-                                """
-                                <div style="
-                                    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                                    padding: 15px;
-                                    border-radius: 8px;
-                                    text-align: center;
-                                    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-                                ">
-                                    <p style="
-                                        color: rgba(255, 255, 255, 0.9);
-                                        font-size: 12px;
-                                        margin: 0 0 5px 0;
-                                        font-weight: 500;
-                                    ">当前价</p>
-                                    <p style="
-                                        color: #FFFFFF;
-                                        font-size: 24px;
-                                        margin: 0;
-                                        font-weight: bold;
-                                        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-                                    ">¥{:.2f}</p>
-                                </div>
-                                """.format(current_price),
-                                unsafe_allow_html=True
-                            )
-                        
-                        with stat_col2:
-                            pct_color = "#f093fb" if pct_change >= 0 else "#4facfe"
-                            pct_color2 = "#f5576c" if pct_change >= 0 else "#00f2fe"
-                            st.markdown(
-                                """
-                                <div style="
-                                    background: linear-gradient(135deg, {} 0%, {} 100%);
-                                    padding: 15px;
-                                    border-radius: 8px;
-                                    text-align: center;
-                                    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-                                ">
-                                    <p style="
-                                        color: rgba(255, 255, 255, 0.9);
-                                        font-size: 12px;
-                                        margin: 0 0 5px 0;
-                                        font-weight: 500;
-                                    ">涨跌幅</p>
-                                    <p style="
-                                        color: #FFFFFF;
-                                        font-size: 24px;
-                                        margin: 0;
-                                        font-weight: bold;
-                                        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-                                    ">{:+.2f}%</p>
-                                </div>
-                                """.format(pct_color, pct_color2, pct_change),
-                                unsafe_allow_html=True
-                            )
-                        
-                        with stat_col3:
-                            st.markdown(
-                                """
-                                <div style="
-                                    background: linear-gradient(135deg, #fa709a 0%, #fee140 100%);
-                                    padding: 15px;
-                                    border-radius: 8px;
-                                    text-align: center;
-                                    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-                                ">
-                                    <p style="
-                                        color: rgba(255, 255, 255, 0.9);
-                                        font-size: 12px;
-                                        margin: 0 0 5px 0;
-                                        font-weight: 500;
-                                    ">成交量</p>
-                                    <p style="
-                                        color: #FFFFFF;
-                                        font-size: 24px;
-                                        margin: 0;
-                                        font-weight: bold;
-                                        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-                                    ">{:.0f}手</p>
-                                </div>
-                                """.format(display_data['vol'].sum()),
-                                unsafe_allow_html=True
-                            )
-                        
-                        with stat_col4:
-                            if 'cum_volume' in display_data.columns:
-                                total_amount = display_data['cum_volume'].iloc[-1] * current_price / 10000
-                                st.markdown(
-                                    """
-                                    <div style="
-                                        background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
-                                        padding: 15px;
-                                        border-radius: 8px;
-                                        text-align: center;
-                                        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-                                    ">
-                                        <p style="
-                                            color: rgba(255, 255, 255, 0.9);
-                                            font-size: 12px;
-                                            margin: 0 0 5px 0;
-                                            font-weight: 500;
-                                        ">成交额</p>
-                                        <p style="
-                                            color: #FFFFFF;
-                                            font-size: 24px;
-                                            margin: 0;
-                                            font-weight: bold;
-                                            text-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-                                        ">{:.1f}万</p>
-                                    </div>
-                                    """.format(total_amount),
-                                    unsafe_allow_html=True
-                                )
-                            else:
-                                st.markdown("-")
-                    
+                        quote = st.columns(4)
+                        quote[0].metric("收盘价", f"{current_price:.2f}")
+                        quote[1].metric("涨跌幅", f"{pct_change:+.2f}%")
+                        quote[2].metric("最高价", f"{max_price:.2f}")
+                        quote[3].metric("最低价", f"{min_price:.2f}")
+                        if 'vol' in display_data:
+                            lots = display_data['vol'].sum()
+                            amount = (display_data['vol'] * display_data['price']).sum() * 100
+                            st.caption(f"全天成交量 {lots:,.0f} 手　 · 　成交额约 {amount/10000:,.1f} 万元")
+
                     with detail_tab2:
                         # 逐笔交易明细
                         st.markdown(f"**全天交易明细（共 {len(display_data)} 笔）**")
@@ -804,7 +608,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
             st.info("暂无数据")
         
     with tab5:
-        heat_tab1, heat_tab2, heat_tab3 = st.tabs(["📊 热度卡片", "🗺️ 热力图", "🚀 拉升板块"])
+        heat_tab1, heat_tab2, heat_tab3 = st.tabs(["热度卡片", "热力图", "拉升板块"])
         
         with heat_tab1:
             render_sector_analysis(engine, snapshot, top_n=10)
@@ -823,11 +627,8 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
 
 
 def render_replay_page():
-    st.title("📈 A股历史复盘系统")
-    
-    # 侧边栏配置
     with st.sidebar:
-        st.header("⚙️ 复盘配置")
+        st.header("回放设置")
         
         # 数据目录选择 - 支持两种结构
         # 1. 新结构: data/20251222/tick/
@@ -865,10 +666,17 @@ def render_replay_page():
             
         data_dirs.sort(reverse=True, key=get_date_key)
         
+        def format_day(path):
+            key = get_date_key(path)
+            try:
+                return datetime.strptime(key, "%Y%m%d").strftime("%Y-%m-%d")
+            except ValueError:
+                return key
+
         selected_dir = st.selectbox(
             "选择交易日期",
             options=data_dirs,
-            format_func=get_date_key
+            format_func=format_day
         )
         
         st.divider()
@@ -885,9 +693,10 @@ def render_replay_page():
         except:
             current_date = datetime.today().date()
             
-        start_time = st.time_input("开始时间", value=time(9, 30))
-        end_time = st.time_input("结束时间", value=time(15, 0))
-        
+        left, right = st.columns(2)
+        start_time = left.time_input("开始时间", value=time(9, 30))
+        end_time = right.time_input("结束时间", value=time(15, 0))
+
         replay_speed_multiplier = st.select_slider(
             "回放速度",
             options=[1, 5, 10, 30, 60, 120, 300, 600],
@@ -895,44 +704,46 @@ def render_replay_page():
             format_func=lambda x: f"{x}x"
         )
         
-        st.caption(f"💡 每秒推进 {replay_speed_multiplier} 秒真实时间")
-        
+        st.caption(f"每 {REFRESH_SECONDS} 秒刷新 · 每秒回放 {replay_speed_multiplier} 秒")
         st.divider()
-        
-        # 显示设置
-        st.subheader("显示设置")
-        
-        # 板块映射源选择
-        current_source = SECTOR_MAPPING_CONFIG.get('source', 'iwencai')
-        sector_source = st.selectbox(
-            "板块映射源",
-            options=["iwencai", "eastmoney"],
-            index=0 if current_source == 'iwencai' else 1,
-            help="选择不同的板块映射格式：iwencai（更全面）或 eastmoney（传统分类）"
-        )
-        
-        # 如果设置改变，更新 config 并重新加载
-        if sector_source != current_source:
-            SECTOR_MAPPING_CONFIG['source'] = sector_source
-            if 'engine' in st.session_state:
-                # 清空旧映射
-                st.session_state.engine.industry_map = {}
-                st.session_state.engine.concept_map = {}
-                st.session_state.engine.region_map = {}
-                # 重新加载
-                st.session_state.engine.load_sector_mappings()
-                st.toast(f"✅ 板块映射源已切换至 {sector_source}")
-                st.rerun()
-        
-        top_n_stocks = st.number_input("个股排行显示数量", min_value=10, max_value=100, value=30)
-        top_n_sectors = st.number_input("板块排行显示数量", min_value=5, max_value=50, value=15)
-        
-        rapid_rise_window = st.slider("异动检测时间窗口(分钟)", 1, 30, 5, help="检测股票在此时间窗口内的涨跌幅变化")
-        rapid_rise_threshold = st.slider("异动幅度阈值(%)", 1.0, 10.0, 3.0, 0.5, help="默认涨跌幅阈值，可在异动监控页面单独调整")
-    
+        with st.expander("榜单与异动设置"):
+            # 板块映射源选择
+            current_source = SECTOR_MAPPING_CONFIG.get('source', 'iwencai')
+            sector_source = st.selectbox(
+                "板块映射源",
+                options=["iwencai", "eastmoney"],
+                index=0 if current_source == 'iwencai' else 1,
+                help="选择不同的板块映射格式：iwencai（更全面）或 eastmoney（传统分类）"
+            )
+
+            # 如果设置改变，更新 config 并重新加载
+            if sector_source != current_source:
+                SECTOR_MAPPING_CONFIG['source'] = sector_source
+                if 'engine' in st.session_state:
+                    # 清空旧映射
+                    st.session_state.engine.industry_map = {}
+                    st.session_state.engine.concept_map = {}
+                    st.session_state.engine.region_map = {}
+                    # 重新加载
+                    st.session_state.engine.load_sector_mappings()
+                    st.toast(f"✅ 板块映射源已切换至 {sector_source}")
+                    st.rerun()
+
+            top_n_sectors = st.number_input("板块排行显示数量", min_value=5, max_value=50, value=15)
+
+            rapid_rise_window = st.slider("异动检测时间窗口(分钟)", 1, 30, 5, help="检测股票在此时间窗口内的涨跌幅变化")
+            rapid_rise_threshold = st.slider("异动幅度阈值(%)", 1.0, 10.0, 3.0, 0.5, help="默认涨跌幅阈值，可在异动监控页面单独调整")
+
     # 初始化引擎
-    if 'engine' not in st.session_state or st.session_state.get('current_dir') != str(selected_dir):
+    day_dir = selected_dir.parent if selected_dir.name == 'tick' else selected_dir
+    sources = (day_dir / 'tick_data.parquet', day_dir / f'stock_pre_close_{date_str}.csv',
+               'data/eastmoney_all_stocks.csv', *SECTOR_MAPPING_CONFIG[sector_source + '_files'].values())
+    revision = tuple(stamp(path) for path in sources)
+    if ('engine' not in st.session_state or st.session_state.get('current_dir') != str(selected_dir)
+            or st.session_state.get('revision') != revision):
+        load_start = time_module.perf_counter()
         st.session_state.initialized = False
+        set_playback(False)
         with st.spinner("正在初始化复盘引擎..."):
             tick_data_file = selected_dir.parent / "tick_data.parquet"
             if tick_data_file.exists():
@@ -956,7 +767,7 @@ def render_replay_page():
             # 定义进度回调函数
             def update_progress(current, total):
                 progress_bar.progress(current / total)
-                status_text.text(f"⚡ 多线程加载中: {current}/{total} 只股票 ({current/total*100:.1f}%)")
+                status_text.text(f"⚡ 行情加载中: {current}/{total} 只股票 ({current/total*100:.1f}%)")
             
             # 使用多线程加载（8个线程并行）
             loaded_count = st.session_state.engine.load_all_stocks_parallel(
@@ -976,19 +787,19 @@ def render_replay_page():
             # 智能检测数据实际起始时间
             st.session_state.engine.detect_data_time_range()
         
-        st.success(f"✅ 全量数据加载完成！已加载 {loaded_count} 只股票")
-        
-        # 显示数据时间范围
-        if hasattr(st.session_state.engine, 'data_start_time') and st.session_state.engine.data_start_time:
-            data_start = st.session_state.engine.data_start_time.strftime('%H:%M:%S')
-            data_end = st.session_state.engine.data_end_time.strftime('%H:%M:%S')
-            st.info(f"📊 数据时间范围: {data_start} - {data_end}")
-        
+        st.session_state.revision = revision
+        elapsed = time_module.perf_counter() - load_start
+        mode = getattr(st.session_state.engine, 'cache_mode', 'legacy')
+        label = {'memory': '内存缓存', 'disk': '磁盘缓存', 'build': '首次处理'}.get(mode, '常规加载')
+        st.session_state.load_summary = f"{label} · {loaded_count:,} 只股票 · {elapsed:.2f} 秒"
+
         if 'replay_time' in st.session_state:
             del st.session_state.replay_time
             
         st.session_state.initialized = True
     
+    if 'load_summary' in st.session_state:
+        st.sidebar.caption(st.session_state.load_summary)
     # 检查回放时间逻辑
     engine = st.session_state.engine
     if 'replay_time' not in st.session_state or st.session_state.replay_time.date() != current_date:
@@ -1005,7 +816,6 @@ def render_replay_page():
             start_time=start_time,
             end_time=end_time,
             replay_speed_multiplier=replay_speed_multiplier,
-            top_n_stocks=top_n_stocks,
             top_n_sectors=top_n_sectors,
             rapid_rise_window=rapid_rise_window,
             rapid_rise_threshold=rapid_rise_threshold
@@ -1014,121 +824,129 @@ def render_replay_page():
         st.info("⌛ 正在准备回放环境...")
 
 
-def render_download_page():
-    """渲染数据下载页面"""
-    st.title("⬇️ A股历史数据下载")
-    st.markdown("---")
-    
-    col1, col2 = st.columns([1, 1])
-    
-    with col1:
-        st.subheader("📅 日期选择")
-        # 使用 date_input 实现日历选择，支持范围
-        selected_date = st.date_input(
-            "选择下载日期 (支持选择时间段)",
-            value=datetime.now().date(),
-            min_value=datetime(2020, 1, 1).date(),
-            max_value=datetime.now().date(),
-            help="点击日历选择日期。如果是单日直接点击；如果是范围，先点开始日期再点结束日期。"
-        )
-        
-        # 数据类型选择已合并
-        
-        st.subheader("⚙️ 下载配置")
-        tick_workers = st.slider("并发下载线程数", 1, 100, 50, help="建议设置在 30-60 之间以平衡速度与稳定性")
-    
-    with col2:
-        st.info("ℹ️ 说明：\n\n1. 系统会自动跳过周末。\n2. 下载的数据将保存在 `data/YYYYMMDD` 目录下。\n3. **重要改进**：由于底层的 `pytdx` 库已打补丁，现在下载分时成交的同时会自动提取准确的**昨日收盘价**，下载速度提升了 200%，且涨跌幅计算完全准确。")
-        
-        # 预览选择
-        if isinstance(selected_date, tuple):
-            if len(selected_date) == 2:
-                start_date, end_date = selected_date
-                days = (end_date - start_date).days + 1
-                st.write(f"已选择范围: **{start_date}** 至 **{end_date}** (共 {days} 天)")
-                date_range_mode = True
-            else:
-                st.write(f"已选择: **{selected_date[0]}**")
-                date_range_mode = False
-                start_date = end_date = selected_date[0]
-        else:
-            st.write(f"已选择: **{selected_date}**")
-            date_range_mode = False
-            start_date = end_date = selected_date
+def download_dates(today, busy):
+    """Return the selected calendar dates; an incomplete interval is never submitted."""
+    first = datetime(2020, 1, 1).date()
+    mode = st.radio("选择方式", ["单日", "日期范围", "多选日期"], horizontal=True,
+                    key="download_mode", disabled=busy, label_visibility="collapsed")
+    limits = dict(disabled=busy, min_value=first, max_value=today, format="YYYY-MM-DD")
+    if mode == "单日":
+        return [st.date_input("下载日期", today, key="download_day", **limits)]
+    if mode == "日期范围":
+        left, right = st.columns(2)
+        start = left.date_input("开始日期", max(first, today - timedelta(days=6)),
+                                key="download_start", **limits)
+        end = right.date_input("结束日期", today, key="download_end", **limits)
+        if start > end:
+            st.warning("结束日期不能早于开始日期。")
+            return []
+        return [start + timedelta(days=i) for i in range((end-start).days + 1)]
+    options = [today - timedelta(days=i) for i in range((today-first).days + 1)]
+    chosen = st.multiselect("下载日期", options, format_func=lambda d: d.isoformat(),
+                            placeholder="输入日期搜索，可选择多个不连续的日期", key="download_days", disabled=busy)
+    return sorted(set(chosen))
 
-    st.markdown("---")
-    
-    # 下载按钮
-    if st.button("🚀 开始下载全量行情数据", type="primary", width="stretch"):
-        status_container = st.status("正在进行大规模行情同步...", expanded=True)
-        
+
+def run_downloads(days, workers):
+    results = []
+    overall = st.progress(0, text=f"总进度  0 / {len(days)} 天")
+    task = st.empty()
+    report = st.empty()
+    for i, day in enumerate(days, 1):
+        code = day.strftime("%Y%m%d")
+        task.progress(0, text=f"{day} · 正在连接行情服务器")
+
+        def update(curr, total):
+            if total and (curr == total or curr % max(1, total // 100) == 0):
+                text = "正在重试或合并文件" if curr == total else f"已处理 {curr:,} / {total:,} 只股票"
+                task.progress(min(curr / total, 1.0), text=f"{day} · {text}")
+
         try:
-            # 准备日期列表
-            from datetime import timedelta
-            current = start_date
-            dates_to_process = []
-            
-            while current <= end_date:
-                if current.weekday() < 5:  # 跳过周末
-                    dates_to_process.append(current)
-                current += timedelta(days=1)
-            
-            if not dates_to_process:
-                status_container.warning("所选范围内没有交易日（全是周末）")
-                return
-                
-            progress_bar = status_container.progress(0, text="总进度")
-            total_steps = len(dates_to_process)
-            
-            for idx, date_obj in enumerate(dates_to_process):
-                date_str = date_obj.strftime('%Y%m%d')
-                date_display = date_obj.strftime('%Y-%m-%d')
-                
-                status_container.write(f"👉 **正在同步: {date_display}**")
-                
-                # 下载分时数据 (已通过补丁集成昨收价)
-                output_dir = f"data/{date_str}/tick"
-                downloader = StockDataDownloader()
-                
-                # 创建子进度条
-                task_progress = status_container.progress(0, text=f"正在采集数据...")
-                
-                # 定义回调函数
-                def update_tick_progress(curr, total):
-                    percent = min(curr / total, 1.0)
-                    task_progress.progress(percent, text=f"📥 行情同步中: {curr}/{total} ({percent:.1%})")
-                    
-                # 开始下载
-                downloader.download_all_stocks(int(date_str), max_workers=tick_workers, output_dir=output_dir, progress_callback=update_tick_progress)
-                
-                # 下载完成，清空或标记子进度条
-                task_progress.empty()
-                status_container.write(f"   - ✅ {date_display} 数据同步完成 (含高精度基准价)")
-                
-                # 更新总进度
-                progress_bar.progress((idx + 1) / total_steps, text=f"总进度: {idx + 1}/{total_steps}")
-            
-            status_container.update(label="🎉 所有下载任务已完成！", state="complete", expanded=False)
-            st.success("✅ 数据下载成功！请前往「历史复盘」页面选择对应日期进行回放。")
-            st.balloons()
-            
-        except Exception as e:
-            status_container.update(label="❌ 下载过程中发生错误", state="error")
-            st.error(f"错误详情: {str(e)}")
+            saved, missed, merged = StockDataDownloader().download_all_stocks(
+                int(code), max_workers=workers, output_dir=f"data/{code}/tick", progress_callback=update)
+            if merged:
+                status = "部分完成" if missed else "已完成"
+                detail = f"已获取 {saved:,} 只 · 未获取 {missed:,} 只"
+            else:
+                status, detail = "未生成行情", "请检查休市日期、数据源或本地文件"
+        except Exception as exc:
+            status, detail = "下载失败", str(exc)
+        results.append({"日期": str(day), "状态": status, "详情": detail})
+        st.session_state.download_report = results.copy()
+        overall.progress(i / len(days), text=f"总进度  {i} / {len(days)} 天")
+        report.dataframe(results, hide_index=True, width="stretch")
+    task.empty()
+
+
+def render_download_page():
+    today = datetime.now().date()
+    busy = st.session_state.get("download_busy", False)
+    with st.sidebar:
+        st.header("下载设置")
+        workers = st.slider("并发线程数", 1, 100, 50, disabled=busy)
+        st.caption("按日期依次下载，线程数仅控制当天的并发量。")
+        skip = st.checkbox("跳过本地已有行情", value=True, disabled=busy,
+                           help="按日期检查 tick_data.parquet。取消勾选后，已有日期也会重新合并，可能覆盖原文件。")
+        st.divider()
+        st.subheader("保存位置")
+        st.caption("data / YYYYMMDD / tick_data.parquet")
+        st.caption("完成后可在「历史复盘」中选择对应日期。")
+
+    st.markdown(f'<div class="headline"><div><strong>数据下载</strong><span>全市场分时成交与昨收价</span></div>'
+                f'<em>{today:%Y-%m-%d}</em></div>', unsafe_allow_html=True)
+    with st.container(border=True, key="download_form"):
+        st.subheader("选择下载日期")
+        picked = download_dates(today, busy)
+        weekdays = [d for d in picked if d.weekday() < 5]
+        local = {d for d in weekdays if (Path("data") / d.strftime("%Y%m%d") / "tick_data.parquet").is_file()}
+        queue = [d for d in weekdays if not skip or d not in local]
+        counts = [("已选日期", len(picked)), ("跳过周末", len(picked)-len(weekdays)),
+                  ("本地已有", len(local)), ("待下载", len(queue))]
+        cells = "".join(f"<div><small>{name}</small><strong>{n}</strong></div>" for name, n in counts)
+        st.markdown(f'<div class="market download-counts">{cells}</div>', unsafe_allow_html=True)
+        note, action = st.columns([3, 1], vertical_alignment="center")
+        note.caption("自动跳过周六、周日。节假日或尚未归档的日期可能没有行情。")
+        if local and not skip:
+            note.warning("本地已有的行情文件将重新合并，可能覆盖原文件。")
+        if action.button(f"开始下载（{len(queue)} 天）", type="primary", width="stretch",
+                         disabled=busy or not queue, key="download_submit"):
+            st.session_state.download_plan = (queue, workers)
+            st.session_state.download_busy = True
+            st.rerun()
+
+    if busy:
+        days, threads = st.session_state.download_plan
+        st.subheader("下载进度")
+        try:
+            run_downloads(days, threads)
+        finally:
+            st.session_state.download_busy = False
+            st.session_state.pop("download_plan", None)
+        st.rerun()
+
+    if st.session_state.get("download_report"):
+        st.subheader("最近一次下载结果")
+        st.dataframe(st.session_state.download_report, hide_index=True, width="stretch")
+    st.subheader("任务预览")
+    if weekdays:
+        rows = [{"日期": str(d), "星期": "周" + "一二三四五"[d.weekday()],
+                 "本地行情": "已有文件" if d in local else "未下载",
+                 "计划": "跳过" if skip and d in local else "下载并合并" if d in local else "下载"}
+                for d in weekdays]
+        st.dataframe(rows, hide_index=True, width="stretch", row_height=36)
+    elif picked:
+        st.caption("所选日期均为周末，请选择其他日期。")
+    else:
+        st.caption("选择日期后，这里会显示下载计划。")
 
 
 def main():
     # 侧边栏导航
-    st.sidebar.title("🧭 系统导航")
-    page = st.sidebar.radio(
-        "选择功能模块", 
-        ["📺 历史复盘", "⬇️ 数据下载"],
-        captions=["回放分时行情与热度", "获取最新的市场数据"]
-    )
-    
+    st.sidebar.markdown('<div class="brand"><i><b></b><b></b><b></b></i>A股复盘</div>', unsafe_allow_html=True)
+    page = st.sidebar.radio("选择功能模块", ["历史复盘", "数据下载"],
+                            horizontal=True, label_visibility="collapsed", disabled=st.session_state.get("download_busy", False))
     st.sidebar.divider()
-    
-    if page == "📺 历史复盘":
+    if page == "历史复盘":
         render_replay_page()
     else:
         render_download_page()

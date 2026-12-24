@@ -69,3 +69,4 @@ temp/
 backup/
 publish_to_github.sh
 
+.venv312/

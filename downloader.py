@@ -256,11 +256,11 @@ class StockDataDownloader:
         # ========================================
         # ✅ 性能优化：自动合并为单文件格式
         # ========================================
-        if success_count > 0:
-            self._merge_to_single_file(date_int, output_dir)
+        merged = self._merge_to_single_file(date_int, output_dir) if success_count > 0 else None
         
         # 生成下载报告
         self._generate_report(date_int, output_dir, success_count, failed_list)
+        return success_count, len(failed_list), merged
     
     def _download_batch(self, stocks_df, date_int, output_dir, max_workers, batch_name, progress_callback=None):
         """

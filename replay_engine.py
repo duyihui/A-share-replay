@@ -8,6 +8,8 @@ import numpy as np
 from pathlib import Path
 from datetime import datetime, time
 import logging
+from heapq import nlargest
+from replay_cache import StockFrames, load_day, stamp
 from typing import Dict, List, Tuple, Optional
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -100,6 +102,12 @@ class ReplayEngine:
         sample_codes = list(self.all_data.keys())[:sample_size]
         
         for code in sample_codes:
+            if isinstance(self.all_data, StockFrames):
+                values = self.fast_data_cache[code][0]
+                stock_min, stock_max = pd.Timestamp(values.min()), pd.Timestamp(values.max())
+                min_time = stock_min if min_time is None else min(min_time, stock_min)
+                max_time = stock_max if max_time is None else max(max_time, stock_max)
+                continue
             df = self.all_data[code]
             if not df.empty and 'datetime' in df.columns:
                 stock_min = df['datetime'].min()
@@ -265,7 +273,16 @@ class ReplayEngine:
         
         if tick_data_file.exists():
             logging.info(f"⚡ 检测到优化格式，使用快速加载: {tick_data_file}")
-            return self._load_from_single_file(tick_data_file, progress_callback)
+            result, self.cache_mode = load_day(tick_data_file)
+            if result is None:
+                return self._load_from_single_file(tick_data_file, progress_callback)
+            table, spans, names, fast = result
+            self.all_data = StockFrames(table, spans)
+            self.fast_data_cache = fast.copy()
+            self.stock_name_map = {**names, **self.stock_name_map}
+            if progress_callback:
+                progress_callback(len(spans), len(spans))
+            return len(spans)
         
         # 否则使用传统的多文件加载 (单个股票一个文件)
         parquet_files = list(self.data_dir.glob("*.parquet"))
@@ -525,6 +542,7 @@ class ReplayEngine:
                     open_price = price_vals[0]
                     open_pct_change = (open_price - pre_close) / pre_close * 100
                 else:
+                    open_price = price_vals[0]
                     pct_change = 0.0
                     open_pct_change = 0.0
                 
@@ -580,6 +598,39 @@ class ReplayEngine:
         
         return snapshot
     
+    def stock_leaders(self, snapshot, mode, limit=20):
+        """Select leaders across the whole snapshot before formatting any rows."""
+        stocks = snapshot['stocks']
+        now = snapshot['time']
+        start = now - pd.Timedelta(minutes=5)
+        if now.time() >= time(13) and start.time() < time(13):
+            start -= pd.Timedelta(minutes=90)
+        cutoff = np.datetime64(start, 'ns')
+
+        def speed(code):
+            times, prices, _, pre_close = self.fast_data_cache[code]
+            if not np.isfinite(pre_close) or pre_close <= 0:
+                return np.nan
+            # 两端涨跌幅共用昨收价，差值单位为百分点。开盘数据不足时取首笔。
+            idx = max(0, times.searchsorted(cutoff, side='right') - 1)
+            base = float(prices[idx])
+            return (stocks[code]['price'] - base) / pre_close * 100 if base > 0 else np.nan
+
+        if mode == 'speed':
+            entries = ((code, speed(code)) for code in stocks)
+            best = nlargest(limit, (pair for pair in entries if np.isfinite(pair[1])),
+                            key=lambda pair: pair[1])
+        else:
+            sign = -1 if mode == 'loss' else 1
+            codes = nlargest(limit, stocks, key=lambda c: sign * stocks[c]['pct_change'])
+            best = [(code, speed(code)) for code in codes]
+        return pd.DataFrame([
+            dict(stock_code=code, stock_name=self.get_stock_name(code),
+                 price=stocks[code]['price'], pct_change=stocks[code]['pct_change'],
+                 speed=value, volume=stocks[code]['volume'])
+            for code, value in best
+        ])
+
     def calculate_stock_rankings(self, snapshot: Dict, top_n: int = 50) -> pd.DataFrame:
         """
         计算个股涨幅排行 - 优化版 (利用预处理好的数组)
@@ -881,20 +932,23 @@ class ReplayEngine:
         import os
         
         source = SECTOR_MAPPING_CONFIG.get('source', 'iwencai')
-        logging.info(f"正在从 {source} 加载板块映射...")
-        
-        if source == 'iwencai':
-            files = SECTOR_MAPPING_CONFIG['iwencai_files']
-            self._load_iwencai_mapping(files['industry'], self.industry_map, "行业")
-            self._load_iwencai_mapping(files['concept'], self.concept_map, "概念")
-            self._load_iwencai_mapping(files['region'], self.region_map, "地区")
-        else:
-            files = SECTOR_MAPPING_CONFIG['eastmoney_files']
-            self._load_eastmoney_mapping(files['industry'], self.industry_map, "行业")
-            self._load_eastmoney_mapping(files['concept'], self.concept_map, "概念")
-            self._load_eastmoney_mapping(files['region'], self.region_map, "地区")
+        files = SECTOR_MAPPING_CONFIG[source + '_files']
+        keys = tuple(stamp(files[k]) for k in ('industry', 'concept', 'region'))
+        maps = self._sector_maps(source, keys)
+        self.industry_map, self.concept_map, self.region_map = maps
 
-    def _load_iwencai_mapping(self, file_path: str, target_map: Dict, label: str):
+    @staticmethod
+    @lru_cache(maxsize=4)
+    def _sector_maps(source, keys):
+        loader = (ReplayEngine._load_iwencai_mapping if source == 'iwencai'
+                  else ReplayEngine._load_eastmoney_mapping)
+        maps = ({}, {}, {})
+        for key, target, label in zip(keys, maps, ('行业', '概念', '地区')):
+            loader(key[0], target, label)
+        return maps
+
+    @staticmethod
+    def _load_iwencai_mapping(file_path: str, target_map: Dict, label: str):
         """加载 iwencai 格式的映射文件"""
         import os
         if not os.path.exists(file_path):
@@ -934,12 +988,11 @@ class ReplayEngine:
                 return
 
             count = 0
-            for _, row in df.iterrows():
-                val = row[code_col]
+            for val, raw_name in zip(df[code_col], df[name_col]):
                 if pd.isna(val): continue
                 
                 code = str(val).split('.')[0].zfill(6)
-                name = str(row[name_col]).strip()
+                name = str(raw_name).strip()
                 
                 if name == 'nan' or not name: continue
                 
@@ -953,7 +1006,8 @@ class ReplayEngine:
         except Exception as e:
             logging.warning(f"加载 iWencai {label}映射失败: {e}")
 
-    def _load_eastmoney_mapping(self, file_path: str, target_map: Dict, label: str):
+    @staticmethod
+    def _load_eastmoney_mapping(file_path: str, target_map: Dict, label: str):
         """加载 eastmoney 格式的映射文件"""
         import os
         if not os.path.exists(file_path):
@@ -991,12 +1045,11 @@ class ReplayEngine:
                 return
 
             count = 0
-            for _, row in df.iterrows():
-                val = row[code_col]
+            for val, raw_name in zip(df[code_col], df[name_col]):
                 if pd.isna(val): continue
                 
                 code = str(val).zfill(6)
-                name = str(row[name_col]).strip()
+                name = str(raw_name).strip()
                 
                 if name == 'nan' or not name: continue
                 
@@ -1031,6 +1084,8 @@ class ReplayEngine:
     
     def load_stock_names(self):
         """加载股票名称映射"""
+        if isinstance(self.all_data, StockFrames):
+            return
         try:
             # 从parquet文件中提取股票名称
             for stock_code, df in self.all_data.items():
@@ -1041,16 +1096,18 @@ class ReplayEngine:
             import os
             csv_path = 'data/eastmoney_all_stocks.csv'
             if os.path.exists(csv_path):
-                import pandas as pd
-                df = pd.read_csv(csv_path)
-                df['stock_code'] = df['stock_code'].astype(str).str.zfill(6)
-                name_dict = dict(zip(df['stock_code'], df['stock_name']))
-                self.stock_name_map.update(name_dict)
-                
+                self.stock_name_map.update(self._csv_names(stamp(csv_path)))
+
             logging.info(f"股票名称映射加载完成，共 {len(self.stock_name_map)} 条记录")
         except Exception as e:
             logging.warning(f"加载股票名称映射失败: {e}")
     
+    @staticmethod
+    @lru_cache(maxsize=2)
+    def _csv_names(key):
+        df = pd.read_csv(key[0])
+        return dict(zip(df['stock_code'].astype(str).str.zfill(6), df['stock_name']))
+
     def get_stock_name(self, stock_code: str) -> str:
         """获取股票名称"""
         return self.stock_name_map.get(stock_code, stock_code)

@@ -170,7 +170,7 @@ def render_sector_detail_view(engine, snapshot):
     # 定义高亮样式
     def highlight_change(val):
         if '+' in val:
-            return 'color: #ff4444'
+            return 'color: #d72c38'
         elif '-' in val and '0.00' not in val:
             return 'color: #00dd88'
         return ''
@@ -201,10 +201,10 @@ def render_sector_card(sector_name, avg_pct, stock_count, total_volume, rank, se
     """
     # 确定颜色
     if avg_pct > 0:
-        color = "#ff4444"  # 红色
+        color = "#d72c38"  # 红色
         icon = "🔥"
     elif avg_pct < 0:
-        color = "#00aa00"  # 绿色
+        color = "#00835b"  # 绿色
         icon = "❄️"
     else:
         color = "#666666"  # 灰色
@@ -215,12 +215,12 @@ def render_sector_card(sector_name, avg_pct, stock_count, total_volume, rank, se
         # 自定义CSS样式卡片
         card_html = f"""
         <div style="
-            background: rgba(255, 255, 255, 0.05);
-            border: 1px solid rgba(255, 255, 255, 0.1);
+            background: #f8f9fb;
+            border: 1px solid #e4e8ee;
             padding: 15px;
             border-radius: 10px;
             margin-bottom: 5px;
-            color: white;
+            color: #182337;
             cursor: pointer;
             transition: all 0.3s ease;
         ">
@@ -231,7 +231,7 @@ def render_sector_card(sector_name, avg_pct, stock_count, total_volume, rank, se
                     <div style="font-size: 12px; opacity: 0.7;">{stock_count} 只成分股</div>
                 </div>
                 <div style="text-align: right;">
-                    <div style="font-size: 24px; font-weight: bold; color: {color}; text-shadow: 0 2px 4px rgba(0,0,0,0.3);">
+                    <div style="font-size: 24px; font-weight: bold; color: {color};">
                         {avg_pct:+.2f}%
                     </div>
                     <div style="font-size: 12px; opacity: 0.7;">
