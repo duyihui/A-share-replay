@@ -65,4 +65,7 @@ label[data-testid=stRadioOption]:has(:focus-visible){outline:2px solid var(--ris
 .download-counts div:nth-child(3){border:0}
 .st-key-download_mode [role=radiogroup] label{padding:5px 6px}
 }
+.stMain [data-stale="true"]{opacity:1!important;transition:none!important}
+.stMain{scrollbar-gutter:stable}
+.st-key-intraday_canvas{min-height:440px;overflow-anchor:none}
 </style>

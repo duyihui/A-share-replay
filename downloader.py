@@ -323,6 +323,8 @@ class StockDataDownloader:
         tick_dir = Path(output_dir)
         parquet_files = [f for f in tick_dir.glob("*.parquet") if f.name != "tick_data.parquet"]
         
+        if getattr(self, "repair_codes", None) and (tick_dir.parent / "tick_data.parquet").exists():
+            parquet_files = [p for p in parquet_files if p.stem in self.repair_codes]
         if not parquet_files:
             logging.warning("未找到需要合并的文件")
             return
@@ -373,13 +375,28 @@ class StockDataDownloader:
         merged_file = tick_dir.parent / "tick_data.parquet"
         logging.info(f"   正在保存到 {merged_file}...")
         
+        if merged_file.exists():
+            # Keep previously merged symbols even if their individual files were archived.
+            old = pd.read_parquet(merged_file)
+            if getattr(self, "repair_codes", None):
+                combined_df = combined_df[~combined_df.stock_code.isin(old.stock_code.unique())]
+                keep = old
+            else:
+                keep = old[~old.stock_code.isin(combined_df.stock_code.unique())]
+            if len(keep):
+                combined_df = pd.concat([combined_df, keep], ignore_index=True)
+                for col in ("stock_code", "stock_name"):
+                    combined_df[col] = combined_df[col].astype("category")
+                combined_df.sort_values(["stock_code","datetime"], inplace=True)
+        temp = merged_file.with_suffix(".parquet.tmp")
         combined_df.to_parquet(
-            merged_file,
+            temp,
             engine='pyarrow',
             compression='snappy',
             index=False
         )
         
+        os.replace(temp, merged_file)
         file_size_mb = merged_file.stat().st_size / 1024 / 1024
         elapsed = time.time() - start_time
         
@@ -462,3 +479,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+

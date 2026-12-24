@@ -70,3 +70,4 @@ backup/
 publish_to_github.sh
 
 .venv312/
+web/node_modules/

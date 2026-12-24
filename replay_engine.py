@@ -3,10 +3,11 @@ A股历史复盘系统 - 核心引擎
 功能: 秒级分时数据回放、实时排行榜计算展示
 """
 
+from insights import bounds, cutoff as window_start
 import pandas as pd
 import numpy as np
 from pathlib import Path
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import logging
 from heapq import nlargest
 from replay_cache import StockFrames, load_day, stamp
@@ -562,25 +563,13 @@ class ReplayEngine:
                 else:
                     snapshot['stats']['flat_count'] += 1
                 
-                # 统计涨跌停
-                # 1. 判定涨跌幅比例
-                if stock_code.startswith(('688', '300', '689')):
-                    ratio = 0.2
-                elif stock_code.startswith(('8', '4', '92')):
-                    ratio = 0.3
-                else:
-                    ratio = 0.1
-                    # 主板 ST 股 5%
-                    if "ST" in self.stock_name_map.get(stock_code, ""):
-                        ratio = 0.05
-                
-                # 2. 计算涨跌停价格 (同 detect_limit_movements 逻辑)
-                limit_up = round(pre_close * (1 + ratio) + 0.0001, 2)
-                limit_down = round(pre_close * (1 - ratio) + 0.0001, 2)
-                
-                if current_price >= limit_up:
+                if not np.isfinite(pre_close) or pre_close <= 0:
+                    continue
+                limit_up, limit_down = bounds(stock_code, self.get_stock_name(stock_code),pre_close)
+                cents = round(float(current_price)*100)
+                if cents >= limit_up:
                     snapshot['stats']['limit_up_count'] += 1
-                elif current_price <= limit_down:
+                elif cents <= limit_down:
                     snapshot['stats']['limit_down_count'] += 1
         
         snapshot['stats']['total_stocks'] = len(snapshot['stocks'])
@@ -598,23 +587,22 @@ class ReplayEngine:
         
         return snapshot
     
-    def stock_leaders(self, snapshot, mode, limit=20):
+    def stock_leaders(self, snapshot, mode, limit=20, *, speed_percent=False, window=5):
         """Select leaders across the whole snapshot before formatting any rows."""
         stocks = snapshot['stocks']
         now = snapshot['time']
-        start = now - pd.Timedelta(minutes=5)
-        if now.time() >= time(13) and start.time() < time(13):
-            start -= pd.Timedelta(minutes=90)
-        cutoff = np.datetime64(start, 'ns')
+        seconds = now.hour*3600+now.minute*60+now.second
+        cutoff = np.datetime64(now.date(),'ns')+np.timedelta64(int(window_start(seconds,window)),'s')
 
         def speed(code):
             times, prices, _, pre_close = self.fast_data_cache[code]
-            if not np.isfinite(pre_close) or pre_close <= 0:
-                return np.nan
-            # 两端涨跌幅共用昨收价，差值单位为百分点。开盘数据不足时取首笔。
+            # 开盘不足五分钟时取首笔。百分比以区间起价为基准，百分点以昨收为基准。
             idx = max(0, times.searchsorted(cutoff, side='right') - 1)
             base = float(prices[idx])
-            return (stocks[code]['price'] - base) / pre_close * 100 if base > 0 else np.nan
+            denominator = base if speed_percent else pre_close
+            if base <= 0 or not np.isfinite(denominator) or denominator <= 0:
+                return np.nan
+            return (round(stocks[code]['price']*100)-round(base*100))*100 / round(denominator*100)
 
         if mode == 'speed':
             entries = ((code, speed(code)) for code in stocks)
@@ -764,7 +752,7 @@ class ReplayEngine:
         if self.current_time is None:
             return abnormal_stocks
         
-        time_window_start = self.current_time - pd.Timedelta(minutes=time_window_minutes)
+        time_window_start = self.current_time - timedelta(minutes=time_window_minutes)
         # 关键修正：确保与 times 数组的 datetime64[ns] 精度一致
         start_np = np.array(time_window_start, dtype='datetime64[ns]')
         end_np = np.array(self.current_time, dtype='datetime64[ns]')
@@ -866,22 +854,8 @@ class ReplayEngine:
 
             current_price = price_vals[end_idx]
             
-            # 计算该股的涨跌停价格
-            if stock_code.startswith(('688', '300', '689')):
-                ratio = 0.2
-            elif stock_code.startswith(('8', '4', '92')):
-                ratio = 0.3
-            else:
-                ratio = 0.1
-                # 只有主板的 ST 股才是 5% 限制，创业板和科创板 ST 仍是 20%
-                stock_name = self.stock_name_map.get(stock_code, "")
-                if "ST" in stock_name:
-                    ratio = 0.05
-                
-            # A股涨跌停计算通常是四舍五入到分，但为了稳健，我们使用 0.005 的偏移
-            limit_up = round(pre_close * (1 + ratio) + 0.0001, 2)
-            limit_down = round(pre_close * (1 - ratio) + 0.0001, 2)
-            
+            up, down = bounds(stock_code,self.get_stock_name(stock_code),pre_close)
+            limit_up, limit_down = (up-.5)/100, (down+.5)/100
             event_type = None
             desc = ""
             
@@ -1189,3 +1163,7 @@ if __name__ == "__main__":
     # engine.load_all_data()
     
     logging.info("复盘引擎初始化完成")
+
+
+
+

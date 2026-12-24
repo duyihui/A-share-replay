@@ -15,8 +15,7 @@ sys.path.append(str(Path(__file__).parent))
 
 from replay_engine import ReplayEngine
 from replay_cache import stamp
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+from intraday_chart import render_intraday, trade_sides
 from sector_analysis import render_sector_analysis, render_sector_heatmap, render_rapid_rise_sectors, render_sector_detail_view
 from downloader import StockDataDownloader
 # from download_pre_close import download_pre_close_parallel, get_stock_pre_close_single
@@ -31,6 +30,12 @@ st.set_page_config(
 )
 
 st.markdown(Path(__file__).with_name("dashboard.css").read_text(encoding="utf8"), unsafe_allow_html=True)
+
+
+stock_search = st.components.v2.component(
+    "stock_search_inline",
+    js=Path(__file__).with_name("stock_search.js").read_text(encoding="utf8"),
+)
 
 
 def market_summary(stats):
@@ -62,6 +67,18 @@ def set_playback(playing):
     st.session_state.play_clock = time_module.monotonic()
 
 
+def seek_replay():
+    restart_replay(st.session_state.replay_slider)
+
+
+def restart_replay(at, play=False):
+    st.session_state.replay_time = at
+    if play:
+        st.session_state.stock_full_day = False
+        st.session_state.detail_tabs = "分时图"
+    set_playback(play)
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def auto_refresh_display(engine, current_date, start_time, end_time, 
                          replay_speed_multiplier, top_n_sectors,
@@ -91,8 +108,10 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
             seconds = int(elapsed * replay_speed_multiplier)
             st.session_state.play_clock = clock - (elapsed - seconds / replay_speed_multiplier)
             new_time = st.session_state.replay_time + pd.Timedelta(seconds=seconds)
-            if st.session_state.replay_time.time() < time(11, 30) <= new_time.time():
-                new_time += pd.Timedelta(minutes=90)
+            lunch = datetime.combine(current_date, time(11, 30))
+            resume = datetime.combine(current_date, time(13))
+            if st.session_state.replay_time < resume and new_time >= lunch:
+                new_time += resume - max(lunch, st.session_state.replay_time)
 
             # 修正：确保不超过结束时间 (15:00)，如果到达结束时间则停止自动刷新
             if new_time >= end_datetime:
@@ -100,6 +119,8 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                 st.session_state.auto_refresh = False
             
             st.session_state.replay_time = new_time
+        else:
+            st.session_state.auto_refresh = False
     
     current_time = st.session_state.replay_time
     
@@ -137,11 +158,12 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
 
     with col_slider:
         # 使用 datetime 对象作为滑块，支持 format 显示时间预览
-        new_replay_time = st.slider(
+        st.session_state.replay_slider = slider_value
+        st.slider(
             "🕐 时间轴",
             min_value=start_datetime,
             max_value=end_datetime,
-            value=slider_value,
+            key="replay_slider", on_change=seek_replay,
             step=pd.Timedelta(seconds=1).to_pytimedelta(), # step 也要统一
             format="HH:mm:ss",
             label_visibility="collapsed"
@@ -156,16 +178,8 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
             st.button("播放", type="primary", help="播放", width="stretch", on_click=set_playback, args=(True,))
 
     with col_btn_reset:
-        if st.button("重置", help="重置", width="stretch"):
-            if 'replay_time' in st.session_state:
-                del st.session_state.replay_time
-            st.session_state.auto_refresh = False
+        st.button("重置", width="stretch", on_click=restart_replay, args=(start_datetime,))
 
-    # 如果用户拖动了滑块，更新时间
-    if new_replay_time != slider_value:
-        current_time = st.session_state.replay_time = new_replay_time
-        st.session_state.auto_refresh = False  # 拖动时自动暂停
-    
     # 获取快照
     snapshot = engine.get_snapshot_at_time(current_time)
     
@@ -184,7 +198,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
         "异动监控",
         "分时图",
         "板块热度"
-    ])
+    ], key="replay_tabs", on_change="rerun")
     
     with tab1:
         modes = {"涨幅榜": "gain", "跌幅榜": "loss", "涨速榜": "speed"}
@@ -226,7 +240,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
             column_config = {
                 "排名": st.column_config.NumberColumn("排名", width="small", format="%d"),
                 "代码": st.column_config.TextColumn("代码", width="medium"),
-                "名称": st.column_config.TextColumn("名称", width="medium"),
+                "名称": st.column_config.TextColumn("名称 ↗", width="medium", help="点击股票名称查看分时图"),
                 # 价格去掉 ¥ 符号
                 "价格": st.column_config.NumberColumn("价格", width="medium", format="%.2f"),
                 "涨跌幅": st.column_config.NumberColumn("涨跌幅", width="medium", format="%+.2f%%"),
@@ -234,13 +248,26 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                 "成交量": st.column_config.NumberColumn("成交量（手）", width="medium", format="localized")
             }
             
-            # 显示表格（简化版，不用on_select）
+            # 回调使用点击时显示的榜单，避免刷新后同一行换成另一只股票。
+            ranking_key = "stock_ranking_display"
+            def open_ranked_stock():
+                cells = st.session_state[ranking_key]["selection"]["cells"]
+                if not cells or cells[0][1] != "名称":
+                    return
+                row = df_show.iloc[cells[0][0]]
+                code = str(row["代码"])
+                st.session_state.chart_stock = code
+                st.session_state.replay_tabs = "分时图"
+                st.session_state.detail_tabs = "分时图"
+                st.session_state[ranking_key] = {"selection": {"cells": [], "rows": [], "columns": []}}
+
             st.dataframe(
                 styled_df,
                 column_config=column_config,
                 width="stretch",
                 hide_index=True,
-                height="content", row_height=34, key="stock_ranking_display"
+                height="content", row_height=34, key=ranking_key,
+                selection_mode="single-cell", on_select=open_ranked_stock
             )
             
             st.caption(f"全市场前 20 名 · 每 {REFRESH_SECONDS} 秒刷新 · 涨速按日涨跌幅的变化计算")
@@ -387,116 +414,46 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
         st.subheader("🔍 个股分时查看器")
         
         if len(engine.all_data) > 0:
-            # 获取个股排行以供默认选择（如果没有搜索的话）
-            stock_rankings = engine.calculate_stock_rankings(snapshot, top_n=50)
-            
-            # 统一的说明
-            st.caption("💡 可在左侧搜索框输入代码或名称，从右侧选择个股查看全天数据")
-            
-            # 搜索框和选择器（同一水平线）
-            col_search, col_select = st.columns([2, 3])
-            
-            with col_search:
-                search_text = st.text_input(
-                    "搜索股票",
-                    placeholder="输入代码或名称...",
-                    help="支持模糊搜索",
-                    label_visibility="collapsed",
-                    key="stock_search_input"
-                )
-            
-            # 创建完整的股票列表（所有已加载的股票）
-            all_stock_options = []
-            for code in sorted(engine.all_data.keys()):
-                name = engine.get_stock_name(code)
-                all_stock_options.append(f"{code} {name}")
-            
-            # 根据搜索文本过滤
-            if search_text:
-                filtered_options = [
-                    opt for opt in all_stock_options 
-                    if search_text.upper() in opt.upper()
-                ]
-            else:
-                # 默认显示排行榜前50只
-                filtered_options = [f"{row['stock_code']} {row['stock_name']}" 
-                                  for _, row in stock_rankings.head(50).iterrows()]
-            
-            with col_select:
-                if filtered_options:
-                    selected_option = st.selectbox(
-                        "选择股票" if not search_text else f"搜索结果 ({len(filtered_options)} 只)",
-                        options=["不选择"] + filtered_options,
-                        label_visibility="collapsed",
-                        key="stock_detail_selector"
-                    )
-                else:
-                    st.info("未找到匹配的股票")
-                    selected_option = "不选择"
-            
-            # 显示股票详情
-            if selected_option != "不选择":
-                stock_code = selected_option.split()[0]
-                stock_name = selected_option.split()[1]
-                
+            if not hasattr(engine, "search_options"):
+                engine.search_options = [(code, engine.get_stock_name(code)) for code in sorted(engine.all_data)]
+            selected = st.session_state.get("chart_stock")
+            if selected not in engine.all_data:
+                selected = None
+            search = stock_search(
+                key="stock_search_input", height="content",
+                data={"selected": selected, "stocks": engine.search_options},
+                on_pick_change=lambda: None,
+            )
+            if search.pick is not None and (search.pick == "" or search.pick in engine.all_data):
+                selected = st.session_state.chart_stock = search.pick
+
+            if selected:
+                stock_code = selected
+                stock_name = engine.get_stock_name(stock_code)
+
                 # 获取股票数据
                 stock_data = engine.all_data.get(stock_code)
                 
                 if stock_data is not None and not stock_data.empty:
-                    # ✅ 修改：直接使用全天数据，不再跟随回放时间筛选
-                    display_data = stock_data
-                    
-                    # 创建标签页：分时图 和 逐笔交易
-                    detail_tab1, detail_tab2 = st.tabs(["分时图", "逐笔交易"])
-                    
-                    with detail_tab1:
-                        # 分时图
-                        fig = make_subplots(
-                            rows=2, cols=1,
-                            row_heights=[0.7, 0.3],
-                            vertical_spacing=0.05,
-                            specs=[[{"secondary_y": True}], [{"secondary_y": False}]]
-                        )
-                        
-                        # 价格线
-                        fig.add_trace(
-                            go.Scatter(
-                                x=display_data['datetime'],
-                                y=display_data['price'],
-                                mode='lines',
-                                name='价格',
-                                line=dict(color='#1f77b4', width=1.5),
-                                fill='tozeroy',
-                                fillcolor='rgba(31, 119, 180, 0.1)'
-                            ),
-                            row=1, col=1
-                        )
-                        
-                        # 昨收价参考线
-                        if 'pre_close' in display_data.columns:
-                            pre_close = display_data['pre_close'].iloc[0]
-                            fig.add_hline(
-                                y=pre_close,
-                                line_dash="dash",
-                                line_color="gray",
-                                annotation_text=f"昨收: {pre_close:.2f}",
-                                row=1, col=1
-                            )
-                        
-                        # 成交量柱状图
-                        fig.add_trace(
-                            go.Bar(
-                                x=display_data['datetime'],
-                                y=display_data['vol'],
-                                name='成交量',
-                                marker_color='rgba(100, 100, 255, 0.5)'
-                            ),
-                            row=2, col=1
-                        )
-                        
-                        # 更新布局
-                        current_price = display_data['price'].iloc[-1]
-                        
+                    opening = datetime.combine(current_date, time(9, 30))
+                    controls, mode, scale, status = st.columns([2, 2, 2, 3], vertical_alignment="center")
+                    controls.button("从开盘播放", on_click=restart_replay, args=(opening, True),
+                                    disabled=end_datetime <= opening, width="stretch")
+                    full_day = mode.toggle("查看全天", key="stock_full_day")
+                    detail = scale.toggle("秒级放大", key="stock_second_detail",
+                                          help="放大至最后一笔成交前的 60 秒，按秒汇总成交量。")
+                    close = datetime.combine(current_date, time(15))
+                    finished = full_day or current_time >= close
+                    status.caption("全天行情" if full_day else f"回放至 {current_time:%H:%M:%S} · {replay_speed_multiplier}×")
+                    # 逐笔数据按时间升序排列，包含回放时刻的全部成交。
+                    stop = len(stock_data) if full_day else stock_data["datetime"].searchsorted(current_time, side="right")
+                    display_data = stock_data.iloc[:stop]
+                    period = "全天" if full_day else f"截至 {current_time:%H:%M:%S} 的"
+                    detail_tab1, detail_tab2 = st.tabs(["分时图", "逐笔交易"], key="detail_tabs", on_change="rerun")
+                    if display_data.empty:
+                        st.info("当前时刻暂无成交，请继续播放或拖动时间轴。")
+                    elif detail_tab1.open:
+                        current_price = display_data["price"].iloc[-1]
                         # 确定昨收价和价格范围
                         if 'pre_close' in display_data.columns:
                             real_pre_close = display_data['pre_close'].iloc[0]
@@ -515,50 +472,28 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                         max_dev = max(abs(max_price - real_pre_close), abs(min_price - real_pre_close)) / real_pre_close
                         limit_ratio = max(base_limit, max_dev * 1.1)
                         
-                        y_min = real_pre_close * (1 - limit_ratio)
-                        y_max = real_pre_close * (1 + limit_ratio)
+                        render_intraday(display_data, stock_code, stock_name, real_pre_close,
+                                        limit_ratio, "收盘" if finished else "现价", detail)
+                        st.caption("逐笔明细 · B 主动买入 · S 主动卖出 · 灰色未分类。分钟源数据的回放秒数为均匀分配的估算值。")
 
-                        fig.update_layout(
-                            title=f"{stock_code} {stock_name} · 收盘 ¥{current_price:.2f} ({pct_change:+.2f}%)",
-                            height=450,
-                            showlegend=False,
-                            hovermode='x unified',
-                            margin=dict(l=0, r=0, t=40, b=0),
-                            yaxis=dict(
-                                title="价格",
-                                range=[y_min, y_max],
-                                tickformat=".2f",
-                                gridcolor='rgba(128,128,128,0.2)'
-                            ),
-                            yaxis2=dict(
-                                title="涨跌幅",
-                                range=[-limit_ratio*100, limit_ratio*100],
-                                tickformat=".1f",
-                                ticksuffix="%",
-                                showgrid=False
-                            )
-                        )
-                        
-                        fig.update_xaxes(tickformat="%H:%M")
-                        st.plotly_chart(fig, width="stretch")
-                        
                         # 显示统计信息
                         quote = st.columns(4)
-                        quote[0].metric("收盘价", f"{current_price:.2f}")
+                        quote[0].metric("收盘价" if finished else "最新价", f"{current_price:.2f}")
                         quote[1].metric("涨跌幅", f"{pct_change:+.2f}%")
                         quote[2].metric("最高价", f"{max_price:.2f}")
                         quote[3].metric("最低价", f"{min_price:.2f}")
                         if 'vol' in display_data:
                             lots = display_data['vol'].sum()
                             amount = (display_data['vol'] * display_data['price']).sum() * 100
-                            st.caption(f"全天成交量 {lots:,.0f} 手　 · 　成交额约 {amount/10000:,.1f} 万元")
+                            st.caption(f"{period}成交量 {lots:,.0f} 手　 · 　成交额约 {amount/10000:,.1f} 万元")
 
-                    with detail_tab2:
+                    else:
                         # 逐笔交易明细
-                        st.markdown(f"**全天交易明细（共 {len(display_data)} 笔）**")
+                        st.markdown(f"**{period}交易明细（共 {len(display_data)} 笔）**")
                         
                         # 添加涨跌标识
                         tick_display = display_data.copy()
+                        tick_display["买卖"] = trade_sides(display_data).map({0: "B", 1: "S", -1: "未分类"})
                         if len(tick_display) > 1:
                             tick_display['变化'] = tick_display['price'].diff()
                             tick_display['方向'] = tick_display['变化'].apply(
@@ -568,7 +503,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                             tick_display['方向'] = '⚪ ─'
                         
                         # 反向排序（最新的在前）
-                        tick_display = tick_display.sort_values('datetime', ascending=False)
+                        tick_display = tick_display.iloc[::-1]
                         
                         # 格式化列
                         tick_display['时间'] = tick_display['datetime'].dt.strftime('%H:%M:%S')
@@ -576,7 +511,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                         tick_display['成交量'] = tick_display['vol'].apply(lambda x: f"{int(x)}")
                         
                         # 选择显示的列
-                        display_cols = ['时间', '价格', '成交量', '方向']
+                        display_cols = ['时间', '价格', '成交量', '买卖', '方向']
                         
                         # 显示数据表格（带滚动）
                         st.dataframe(
@@ -598,7 +533,7 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
                         st.download_button(
                             label="📥 下载逐笔数据 (CSV)",
                             data=csv,
-                            file_name=f"{stock_code}_{stock_name}_全天逐笔.csv",
+                            file_name=f"{stock_code}_{stock_name}_{'全天' if full_day else current_time.strftime('%H%M%S')}逐笔.csv",
                             mime="text/csv",
                             width="stretch"
                         )
@@ -607,6 +542,8 @@ def auto_refresh_display(engine, current_date, start_time, end_time,
         else:
             st.info("暂无数据")
         
+    if not tab5.open:
+        return
     with tab5:
         heat_tab1, heat_tab2, heat_tab3 = st.tabs(["热度卡片", "热力图", "拉升板块"])
         
