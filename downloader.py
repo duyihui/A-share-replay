@@ -6,10 +6,15 @@ A股历史分时数据下载器 - 优化版
 
 import pandas as pd
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from replay_cache import PENDING
 from pytdx.hq import TdxHq_API
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from time import monotonic
+from threading import Condition
+import numpy as np
 from datetime import datetime
-from tqdm import tqdm
 import logging
 
 # 配置日志
@@ -21,6 +26,42 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+
+class Cancelled(Exception):
+    pass
+
+
+class DownloadControl:
+    def __init__(self):
+        self.condition = Condition()
+        self.paused = self.cancelled = False
+        self.started = monotonic()
+        self.paused_at = None
+        self.idle = 0.
+
+    def change(self, action):
+        with self.condition:
+            if action == "cancel":
+                self.cancelled = True
+            elif action == "pause" and not self.paused:
+                self.paused_at = monotonic()
+                self.paused = True
+            elif action == "resume" and self.paused:
+                self.idle += monotonic() - self.paused_at
+                self.paused_at = None
+                self.paused = False
+            self.condition.notify_all()
+
+    def elapsed(self):
+        with self.condition:
+            return (self.paused_at or monotonic()) - self.started - self.idle
+
+    def checkpoint(self):
+        with self.condition:
+            self.condition.wait_for(lambda: not self.paused or self.cancelled)
+            if self.cancelled:
+                raise Cancelled()
+
 
 class StockDataDownloader:
     """股票历史分时数据下载器"""
@@ -35,6 +76,10 @@ class StockDataDownloader:
     def __init__(self, stock_csv_path='data/eastmoney_all_stocks.csv'):
         """初始化下载器"""
         self.stock_csv_path = stock_csv_path
+        self.control = DownloadControl()
+        self.notify = lambda **info: None
+        self.replace_codes = set()
+        self.refreshed = set()
         self.stocks_df = None
         self.load_stock_list()
         
@@ -67,20 +112,27 @@ class StockDataDownloader:
     def test_connectivity(self):
         """测试服务器连通性"""
         logging.info("正在测试通达信服务器连通性...")
-        available_servers = []
+        probes = []
         
         for ip, port in self.TDX_SERVERS:
-            api = TdxHq_API(heartbeat=True)
+            self.control.checkpoint()
+            api = TdxHq_API()
+            started = monotonic()
+            ms = None
             try:
                 with api.connect(ip, port, time_out=2):
                     # 尝试获取一个简单数据来验证
-                    if api.get_security_count(0) is not None:
+                    if api.get_security_count(0):
                         logging.info(f"✅ 服务器 {ip}:{port} 连接正常")
-                        available_servers.append((ip, port))
+                        ms = round((monotonic() - started) * 1000, 1)
                     else:
                         logging.warning(f"❌ 服务器 {ip}:{port} 连接成功但无响应")
             except Exception as e:
                 logging.error(f"❌ 服务器 {ip}:{port} 连接失败: {e}")
+            probes.append(dict(host=ip, port=port, ms=ms))
+            probes.sort(key=lambda p: float("inf") if p["ms"] is None else p["ms"])
+            self.notify(servers=probes.copy())
+        available_servers = [(p["host"], p["port"]) for p in probes if p["ms"] is not None]
         
         if not available_servers:
             logging.error("⚠️ 警告: 所有配置的通达信服务器均无法连接！下载任务极可能全部失败。")
@@ -99,13 +151,15 @@ class StockDataDownloader:
         
         # 0. 快速检查：如果文件已存在，直接跳过
         file_path = os.path.join(save_dir, f"{stock_code}.parquet")
-        if os.path.exists(file_path):
+        self.control.checkpoint()
+        if stock_code not in self.replace_codes and os.path.exists(file_path):
             return (stock_code, True, "文件已存在，跳过")
         
         last_error = None
         
         # 尝试多个服务器
         for server in self.TDX_SERVERS[:retry_count]:
+            self.control.checkpoint()
             api = TdxHq_API()
             try:
                 # 增加超时设置
@@ -119,6 +173,7 @@ class StockDataDownloader:
                 batch_size = 2000
                 
                 while True:
+                    self.control.checkpoint()
                     data = api.get_history_transaction_data(
                         market, stock_code, start, batch_size, date_int
                     )
@@ -139,7 +194,6 @@ class StockDataDownloader:
                         
                     start += batch_size
                 
-                api.disconnect()
                 
                 # 如果中途出错导致 data is None，则视作这次尝试失败
                 if data is None:
@@ -163,52 +217,56 @@ class StockDataDownloader:
                     # 昨收价已通过补丁后的 pytdx 直接获取
                     if 'pre_close' in df.columns:
                         df['pre_close'] = df['pre_close'].astype('float32')
+                    if stock_code in self.replace_codes:
+                        values = df[["price", "pre_close"]].to_numpy()
+                        if not np.isfinite(values).all() or (values <= 0).any() or df.pre_close.nunique() != 1:
+                            raise ValueError("重抓数据的成交价或昨收异常")
+                        ts = pd.to_datetime(str(date_int) + " " + df["time"].astype(str), errors="coerce")
+                        if ts.isna().any() or not ts.dt.strftime("%Y%m%d").eq(str(date_int)).all():
+                            raise ValueError("重抓时间异常")
+                        df = df.iloc[ts.argsort(kind="stable")]
                     
                     # 保存为parquet格式(压缩+快速读取)
                     file_path = os.path.join(save_dir, f"{stock_code}.parquet")
-                    df.to_parquet(file_path, compression='gzip', index=False)
+                    self.control.checkpoint()
+                    temp = file_path + ".tmp"
+                    df.to_parquet(temp, compression='gzip', index=False)
+                    os.replace(temp, file_path)
                     
                     return (stock_code, True, f"成功下载 {len(all_data)} 条数据(含昨收价)")
                 else:
                     return (stock_code, False, f"当日无数据 (Exchange:{market})")
                     
+            except Cancelled:
+                raise
             except Exception as e:
                 last_error = str(e)
+            finally:
                 try:
                     api.disconnect()
-                except:
+                except Exception:
                     pass
-                continue
         
         return (stock_code, False, f"尝试均失败. 错误: {last_error}")
     
     def download_all_stocks(self, date_int, max_workers=10, output_dir=None, max_retry=3, progress_callback=None):
-        """
-        下载全市场股票数据
-        
-        Args:
-            date_int: 日期(20251216格式)
-            max_workers: 线程数
-            output_dir: 输出目录
-            max_retry: 失败重试次数
-            progress_callback: 进度回调函数 func(current, total)
-        """
-    def download_all_stocks(self, date_int, max_workers=10, output_dir=None, max_retry=3, progress_callback=None):
-        """
-        下载全市场股票数据
-        """
+        """下载全市场股票数据，重试仅覆盖可恢复的失败。"""
+        self.refreshed.clear()
         # 1. 先测试连通性，并只保留有效服务器
+        self.notify(phase="服务器测速")
         valid_servers = self.test_connectivity()
         if valid_servers:
             logging.info(f"将仅使用 {len(valid_servers)} 个可用服务器进行下载")
             self.TDX_SERVERS = valid_servers
         else:
-            logging.error("没有可用服务器，尝试使用默认列表继续（可能会很慢）...")
+            raise ConnectionError("所有行情服务器均未响应，请稍后重试")
         
         # 创建保存目录 (新格式: data/日期/tick)
         if output_dir is None:
             output_dir = f"data/{date_int}/tick"
         os.makedirs(output_dir, exist_ok=True)
+        # A failed/interrupted job stays unpublished until a retry completes.
+        (Path(output_dir) / PENDING).touch()
         
         logging.info(f"开始下载 {date_int} 的数据,共 {len(self.stocks_df)} 只股票")
         logging.info(f"数据保存至: {output_dir}")
@@ -232,30 +290,20 @@ class StockDataDownloader:
                 logging.warning("   如果是下载【今天】的数据，通常需要等到晚上(18:00后)服务器归档后才能下载历史分时。")
         # ==================================
         
-        # 失败重试 (如果是因为无数据，重试也没用，这里简单判断一下)
-        # 如果大量失败且原因是无数据，跳过重试
-        if len(failed_list) > len(self.stocks_df) * 0.9 and "当日无数据" in failed_list[0][1]:
-             logging.warning("绝大多数股票无数据，跳过重试。")
-        else:
-            retry_round = 1
-            while failed_list and retry_round <= max_retry:
-                logging.info(f"第 {retry_round} 次重试,剩余失败股票: {len(failed_list)} 只")
-                
-                # 从失败列表中获取股票代码
-                failed_codes = [code for code, _ in failed_list]
-                retry_df = self.stocks_df[self.stocks_df['stock_code'].isin(failed_codes)]
-                
-                retry_success, retry_failed = self._download_batch(
-                    retry_df, date_int, output_dir, max_workers, f"第{retry_round}次重试", None
-                )
-                
-                success_count += retry_success
-                failed_list = retry_failed
-                retry_round += 1
-        
-        # ========================================
-        # ✅ 性能优化：自动合并为单文件格式
-        # ========================================
+        unavailable = [(c, reason) for c, reason in failed_list if "当日无数据" in reason]
+        failed_list = [(c, reason) for c, reason in failed_list if "当日无数据" not in reason]
+        for retry_round in range(1, max_retry + 1):
+            if not failed_list:
+                break
+            self.control.checkpoint()
+            retry_df = self.stocks_df[self.stocks_df.stock_code.isin([c for c, _ in failed_list])]
+            self.TDX_SERVERS = self.TDX_SERVERS[1:] + self.TDX_SERVERS[:1]
+            retry_success, failed_list = self._download_batch(
+                retry_df, date_int, output_dir, max_workers, f"第{retry_round}次重试", progress_callback)
+            success_count += retry_success
+        failed_list.extend(unavailable)
+        self.control.checkpoint()
+        self.notify(phase="合并行情", failures=failed_list[:50], failed=len(failed_list))
         merged = self._merge_to_single_file(date_int, output_dir) if success_count > 0 else None
         
         # 生成下载报告
@@ -269,38 +317,39 @@ class StockDataDownloader:
         success_count = 0
         failed_list = []
         
-        # 使用线程池并发下载
+        total = len(stocks_df)
+        started = self.control.elapsed()
+        self.notify(phase=batch_name, done=0, size=total, progress=0, rate=0, eta=None, failed=0)
+        rows = iter(stocks_df.iterrows())
+        pending = set()
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # 提交所有任务
-            futures = {
-                executor.submit(self.fetch_single_stock, row, date_int, output_dir): row['stock_code']
-                for _, row in stocks_df.iterrows()
-            }
-            
-            total_tasks = len(futures)
-            completed_tasks = 0
-            
-            # 使用tqdm显示进度条
-            with tqdm(total=total_tasks, desc=batch_name, ncols=100) as pbar:
-                for future in as_completed(futures):
-                    stock_code, success, message = future.result()
-                    
+            while True:
+                self.control.checkpoint()
+                while len(pending) < max_workers:
+                    row = next(rows, None)
+                    if row is None:
+                        break
+                    pending.add(executor.submit(self.fetch_single_stock, row[1], date_int, output_dir))
+                if not pending:
+                    break
+                completed, pending = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
+                if not completed:
+                    continue
+                for future in completed:
+                    code, success, message = future.result()
                     if success:
                         success_count += 1
+                        self.refreshed.add(code)
                     else:
-                        failed_list.append((stock_code, message))
-                    
-                    pbar.update(1)
-                    pbar.set_postfix({'成功': success_count, '失败': len(failed_list)})
-                    
-                    # 调用外部回调
-                    completed_tasks += 1
-                    if progress_callback:
-                        try:
-                            progress_callback(completed_tasks, total_tasks)
-                        except:
-                            pass
-        
+                        failed_list.append((code, message))
+                done = success_count + len(failed_list)
+                elapsed = self.control.elapsed() - started
+                rate = done / elapsed if elapsed > 0 else 0
+                self.notify(done=done, failed=len(failed_list), rate=round(rate, 2),
+                            eta=round((total-done)/rate) if rate and elapsed >= 1 else None)
+                if progress_callback:
+                    progress_callback(done, total)
+
         return success_count, failed_list
     
     def _merge_to_single_file(self, date_int, output_dir):
@@ -321,10 +370,13 @@ class StockDataDownloader:
         
         # 查找所有parquet文件（排除已存在的tick_data.parquet）
         tick_dir = Path(output_dir)
+        control = getattr(self, "control", None)
         parquet_files = [f for f in tick_dir.glob("*.parquet") if f.name != "tick_data.parquet"]
         
         if getattr(self, "repair_codes", None) and (tick_dir.parent / "tick_data.parquet").exists():
             parquet_files = [p for p in parquet_files if p.stem in self.repair_codes]
+        if getattr(self, "replace_codes", None):
+            parquet_files = [p for p in parquet_files if p.stem in self.refreshed]
         if not parquet_files:
             logging.warning("未找到需要合并的文件")
             return
@@ -334,6 +386,8 @@ class StockDataDownloader:
         # 读取所有文件并合并
         all_dataframes = []
         for file_path in parquet_files:
+            if control:
+                control.checkpoint()
             try:
                 df = pd.read_parquet(file_path)
                 
@@ -378,7 +432,7 @@ class StockDataDownloader:
         if merged_file.exists():
             # Keep previously merged symbols even if their individual files were archived.
             old = pd.read_parquet(merged_file)
-            if getattr(self, "repair_codes", None):
+            if getattr(self, "repair_codes", None) and not getattr(self, "replace_codes", None):
                 combined_df = combined_df[~combined_df.stock_code.isin(old.stock_code.unique())]
                 keep = old
             else:
@@ -388,15 +442,16 @@ class StockDataDownloader:
                 for col in ("stock_code", "stock_name"):
                     combined_df[col] = combined_df[col].astype("category")
                 combined_df.sort_values(["stock_code","datetime"], inplace=True)
-        temp = merged_file.with_suffix(".parquet.tmp")
-        combined_df.to_parquet(
-            temp,
-            engine='pyarrow',
-            compression='snappy',
-            index=False
-        )
-        
-        os.replace(temp, merged_file)
+        with NamedTemporaryFile(dir=merged_file.parent, suffix=".parquet.tmp", delete=False) as out:
+            temp = Path(out.name)
+        try:
+            combined_df.to_parquet(temp, engine='pyarrow', compression='snappy', index=False)
+            if control:
+                control.checkpoint()
+            os.replace(temp, merged_file)
+        finally:
+            temp.unlink(missing_ok=True)
+        (tick_dir / PENDING).unlink(missing_ok=True)
         file_size_mb = merged_file.stat().st_size / 1024 / 1024
         elapsed = time.time() - start_time
         

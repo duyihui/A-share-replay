@@ -1,34 +1,28 @@
-import { computed, ref, shallowRef } from "vue";
+import { computed, shallowRef, watch, type WatchSource } from "vue";
 
-// Sort a copy so the same snapshot can also drive the heatmap and detail views.
-export function useRanking<T>(source: () => T[], initial: keyof T) {
-  const key: { value: keyof T } = shallowRef(initial);
-  const ascending = ref(false);
-  function reset(column: keyof T, asc = false) {
-    key.value = column;
-    ascending.value = asc;
+// Hold the entire displayed frame so rank and price always refer to the same time.
+export function useHoverHold<T>(source: () => T, reset: WatchSource[]) {
+  const held = shallowRef<{ rows: T; at: number }>();
+  const rows = computed(() => held.value?.rows ?? source());
+  function hold(event: PointerEvent, playing: boolean, at: number) {
+    if (playing && event.pointerType === "mouse") held.value = { rows: source(), at };
   }
-  function toggle(column: keyof T) {
-    reset(column, key.value === column ? !ascending.value : false);
+  function release() { held.value = undefined; }
+  watch(reset, release);
+  return { held, rows, hold, release };
+}
+
+// The server sorts the full market before applying the requested row limit.
+export function useRanking<K extends string>(order: { key: K; ascending: boolean }) {
+  function reset(key: K, ascending = false) {
+    order.key = key;
+    order.ascending = ascending;
   }
-  const sorted = computed(() =>
-    [...source()].sort((a, b) => {
-      const x = a[key.value],
-        y = b[key.value];
-      if (x == null || y == null) return Number(x == null) - Number(y == null);
-      const diff =
-        typeof x === "string"
-          ? x.localeCompare(String(y), "zh-CN")
-          : Number(x) - Number(y);
-      return ascending.value ? diff : -diff;
-    }),
-  );
-  function direction(column: keyof T) {
-    return key.value !== column
-      ? "none"
-      : ascending.value
-        ? "ascending"
-        : "descending";
+  function toggle(column: K) {
+    reset(column, order.key === column && !order.ascending);
   }
-  return { sorted, toggle, reset, direction };
+  function direction(column: K) {
+    return order.key !== column ? "none" : order.ascending ? "ascending" : "descending";
+  }
+  return { toggle, reset, direction };
 }

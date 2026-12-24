@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { useReplay, pct, color, fmt, kinds, seconds } from "./replay";
-import type { Sector } from "./replay";
-import { useRanking } from "./sort";
+import { useReplay, pct, color, fmt, kinds, seconds, clock } from "./replay";
+import { useHoverHold, useRanking } from "./sort";
+import Sentiment from "./Sentiment.vue";
 const r = useReplay(),
   s = r.settings;
 const page = ref(0);
@@ -33,8 +33,12 @@ const alerts = computed(() =>
     .slice(0, 5),
 );
 const sort = ref("涨幅降序");
+const { held, rows, hold, release } = useHoverHold(() => r.frame, [
+  () => r.day, () => r.playing, () => r.section, () => s.kind, () => s.source,
+  () => s.sector, () => s.sectorOrder.key, () => s.sectorOrder.ascending, () => s.count, sort,
+]);
 const members = computed(() =>
-  [...(r.frame?.members || [])].sort((a, b) =>
+  [...(rows.value?.sector === s.sector ? rows.value.members : [])].sort((a, b) =>
     sort.value === "成交量"
       ? b.volume - a.volume
       : sort.value === "涨幅降序"
@@ -42,22 +46,36 @@ const members = computed(() =>
         : a.pct_change - b.pct_change,
   ),
 );
-const groups = computed(() => r.frame?.sectors[s.kind] || []);
+const groups = computed(() => rows.value?.sectors[s.kind] || []);
+// Select once on entry, never chase changing leaders while the user studies a stock.
+watch(() => s.sector, (name, _, cleanup) => {
+  if (!name || r.comparing) return;
+  const stop = watch(members, (list) => {
+    if (!list.length) return;
+    stop();
+    if (!r.comparing) void r.select(list[0].stock_code);
+  });
+  cleanup(stop);
+});
+function showGroup() {
+  if (!r.grid) r.toggleGrid();
+  r.follow = false;
+  r.ticks = false;
+  r.fillGrid(members.value);
+}
 const columns = {
   sector: "板块",
   avg_pct_change: "平均涨跌幅",
   stock_count: "成分股",
   total_volume: "总成交量（手）",
 } as const;
-const { sorted, toggle, direction } = useRanking<Sector>(
-  () => groups.value.slice(0, s.count),
-  "avg_pct_change",
-);
+const { toggle, direction } = useRanking(s.sectorOrder);
+const extremes = computed(() => members.value.filter(x => Math.abs(x.pct_change) > 30));
 const summary = computed(() => {
   const m = members.value,
     n = m.length;
   return [
-    pct(m.reduce((a, b) => a + b.pct_change, 0) / n),
+    n ? pct(m.reduce((a, b) => a + b.pct_change, 0) / n) : "—",
     m.filter((x) => x.pct_change > 0).length,
     m.filter((x) => x.pct_change < 0).length,
     fmt(m.reduce((a, b) => a + b.volume, 0)),
@@ -86,50 +104,9 @@ const summary = computed(() => {
         {{ v }}
       </button>
     </nav>
+    <small v-if="held" class="held-label">已固定 {{ clock(held.at) }} · 移开鼠标恢复</small>
     <template v-if="r.section === '短线情绪'">
-      <template v-if="mood">
-        <div class="row wrap">
-          <b>触板 {{ mood.hit }}</b
-          ><b class="up">封板 {{ mood.sealed }}</b>
-          <b class="down">炸板未封 {{ mood.broken.length }}</b>
-          <b
-            >封板率
-            {{
-              mood.hit
-                ? pct((100 * mood.sealed) / mood.hit).replace("+", "")
-                : "—"
-            }}</b
-          >
-        </div>
-        <h3>连板天梯</h3>
-        <small
-          >按独立日线及本地分时估算，缺昨收时参考前收，已回溯
-          {{ mood.depth }}
-          日。缺日即停，板数为下限，特殊交易规则可能影响判断。</small
-        >
-        <div class="scroll">
-          <div
-            class="row wrap rapid"
-            v-for="n in [...new Set(mood.ladder.map((x) => x[1]))]"
-          >
-            <b class="up">{{ n }} 板</b>
-            <button
-              class="link"
-              v-for="[c] in mood.ladder.filter((x) => x[1] === n)"
-              @click="r.select(c)"
-            >
-              {{ r.names[c] }}
-            </button>
-          </div>
-          <p v-if="!mood.hit">当前暂无触板股票</p>
-          <div class="row wrap rapid" v-if="mood.broken.length">
-            <b>炸板未封</b
-            ><button class="link" v-for="c in mood.broken" @click="r.select(c)">
-              {{ r.names[c] }}
-            </button>
-          </div>
-        </div>
-      </template>
+      <Sentiment v-if="mood" :mood="mood" />
       <p v-else>正在核对历史收盘行情…</p>
     </template>
     <template v-else-if="r.section === '异动监控'">
@@ -249,7 +226,8 @@ const summary = computed(() => {
       <div class="row wrap">
         <button @click="s.sector = ''">← 返回</button>
         <h2>{{ s.sector }}</h2>
-        <span>均涨幅 {{ summary[0] }}</span
+        <button :disabled="!members.length" @click="showGroup" title="保留固定股票，其余按当前成分股排序载入">同屏看板块</button>
+        <span title="已成交成分股涨跌幅的算术平均值">等权涨跌幅 {{ summary[0] }}</span
         ><span class="up">上涨 {{ summary[1] }}</span
         ><span class="down">下跌 {{ summary[2] }}</span
         >共 {{ members.length }} 只 · {{ summary[3] }} 手
@@ -259,6 +237,12 @@ const summary = computed(() => {
           <option>成交量</option>
         </select>
       </div>
+      <details v-if="extremes.length">
+        <summary>含 {{ extremes.length }} 只涨跌幅超过 ±30% 的股票，按实际涨跌幅计入均值</summary>
+        <button v-for="x in extremes" :key="x.stock_code" class="link" @click="r.select(x.stock_code)">
+          {{ x.stock_name }} {{ pct(x.pct_change) }}
+        </button>
+      </details>
       <div class="scroll">
         <table>
           <thead>
@@ -269,8 +253,8 @@ const summary = computed(() => {
               <th>成交量（手）</th>
             </tr>
           </thead>
-          <tbody>
-            <tr v-for="x in members">
+          <tbody @pointerenter="hold($event, r.playing, r.now)" @pointerleave="release" @pointercancel="release">
+            <tr v-for="x in members" :key="x.stock_code" :class="{ selected: x.stock_code === r.code }">
               <td>
                 <button class="link" @click="r.select(x.stock_code)">
                   {{ x.stock_name }} {{ x.stock_code }}
@@ -296,7 +280,7 @@ const summary = computed(() => {
         <small v-if="r.section === '拉升板块'"
           >{{ s.window }} 分钟内涨幅 ≥ {{ s.threshold }}%</small
         >
-        <small v-else>点击板块查看成分股</small>
+        <small v-else>点击查看成分股{{ r.comparing ? "" : "，联动首位个股分时" }}</small>
       </div>
       <template v-if="r.section === '板块涨速'">
         <small
@@ -389,8 +373,8 @@ const summary = computed(() => {
               </th>
             </tr>
           </thead>
-          <tbody>
-            <tr v-for="g in sorted" :key="g.sector">
+          <tbody @pointerenter="hold($event, r.playing, r.now)" @pointerleave="release" @pointercancel="release">
+            <tr v-for="g in groups.slice(0, s.count)" :key="g.sector">
               <td>
                 <button class="link" @click="s.sector = g.sector">
                   {{ g.sector }}

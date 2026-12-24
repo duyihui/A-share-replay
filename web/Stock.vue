@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { ref, computed, watch, watchEffect, onBeforeUnmount } from "vue";
-import { useReplay, clock, color, pct, fmt, tradeCount } from "./replay";
+import { useReplay, clock, color, pct, fmt, tradeCount, chartInk } from "./replay";
 import Daily from "./Daily.vue";
+import { training, markers } from "./training";
 const view = ref("分时");
 watch(view, (v) => {
   if (v !== "分时") r.full = false;
 });
 import Comparison from "./Comparison.vue";
 import render from "../intraday.js";
+import { desk, currentGroup, star } from "./desk";
+const showBoards = ref(true);
 const r = useReplay(),
   host = ref<HTMLElement>(),
   query = ref(""),
@@ -15,6 +18,9 @@ const r = useReplay(),
   open = ref(false),
   search = ref<HTMLInputElement>(),
   page = ref(0);
+watch(() => r.grid, (grid) => {
+  if (grid && view.value === "日K") view.value = "分时";
+});
 const matches = computed(() => {
   const q = query.value.trim().toUpperCase();
   return q
@@ -91,6 +97,7 @@ const visible = computed(() => {
     low,
     change: 100 * (price / close - 1),
     times: data.times.slice(0, lo),
+    boards: (data.boards ?? []).filter(([i]) => i < lo),
     sides: data.sides.slice(0, lo),
     lots: volumes.reduce((a, b) => a + b, 0),
     amount: volumes.reduce((a, b, i) => a + b * prices[i], 0) / 100,
@@ -105,7 +112,9 @@ watchEffect(
       host.value.shadowRoot || host.value.attachShadow({ mode: "open" });
     dispose = render({
       parentElement: shadow,
-      data: { ...visible.value, detail: r.detail },
+      data: { ...visible.value, detail: r.detail, seek: r.seek, dark: desk.dark, compact: desk.compact,
+        fills: markers(r.code,r.day,r.now),
+        boards: showBoards.value ? visible.value.boards : [] },
     });
   },
   { flush: "post" },
@@ -242,7 +251,7 @@ function csv() {
       </button>
       <button
         :disabled="!r.candidates.length"
-        @click="r.fillGrid"
+        @click="r.fillGrid()"
         title="保留固定股票，其余位置按排名替换"
       >
         载入{{ r.settings.sector || "当前榜单" }}前 {{ r.cells }}
@@ -281,7 +290,7 @@ function csv() {
           {{ r.pinned.includes(item.code) ? "★" : "☆" }}
         </button>
         <button @click="r.select(item.code)">
-          <i :style="{ background: item.stroke }"></i>{{ r.names[item.code] }}
+          <i :style="{ background: chartInk(item.stroke) }"></i>{{ r.names[item.code] }}
         </button>
         <button
           :aria-label="'移除' + r.names[item.code]"
@@ -295,15 +304,19 @@ function csv() {
       <b
         >{{ r.names[r.code] }} <small>{{ r.code }}</small></b
       >
+      <button class="star" :class="{marked:currentGroup.codes.includes(r.code)}"
+        :title="'自选分组 · '+currentGroup.name" :aria-pressed="currentGroup.codes.includes(r.code)"
+        @click="star(r.code)">{{ currentGroup.codes.includes(r.code) ? '★ 已自选' : '☆ 加自选' }}</button>
       <button @click="r.play(34200)">从开盘播放</button
       ><label
         ><input
           type="checkbox"
-          :disabled="r.playing || view !== '分时'"
+            :disabled="r.playing || view !== '分时' || (training.enabled && training.blind)"
           v-model="r.full"
         />查看全天</label
       >
       <label><input type="checkbox" v-model="r.detail" />秒级放大</label>
+      <label v-if="view !== '日K' && !r.ticks"><input type="checkbox" v-model="showBoards" />封板标记</label>
       <button class="right" @click="r.ticks = !r.ticks">
         {{
           r.ticks
@@ -326,7 +339,13 @@ function csv() {
     <div :class="{ paired: view === '左右联动' && !r.ticks }">
       <Daily v-if="view !== '分时' && r.code && !r.ticks" />
       <div v-if="view !== '日K' || r.ticks || !r.code" style="min-width: 0">
-        <Comparison
+        <div class="board-strip" v-if="!r.ticks && visible && showBoards && visible.boards.length">
+          <small title="按成交价是否等于估算涨停价推断，不代表实际封单状态">触板推算</small>
+          <button v-for="[i,label] in visible.boards" :key="i"
+            :class="{ broken: label === '炸板', resealed: label === '回封' }"
+            @click="r.seek(visible.times[i])">{{ label }} {{ clock(visible.times[i]) }}</button>
+        </div>
+        <Comparison :show-boards="showBoards"
           v-if="
             (r.selected.length > 1 || (r.grid && r.selected.length)) && !r.ticks
           "
@@ -341,7 +360,10 @@ function csv() {
           }}
         </div>
         <template v-else>
-          <div v-if="!r.ticks" ref="host" style="min-height: 438px"></div>
+          <template v-if="!r.ticks">
+            <small>点击分时图跳转并暂停 · 悬停查看成交</small>
+            <div ref="host" style="min-height: 438px"></div>
+          </template>
           <template v-else>
             <div class="row">
               <small>{{ fmt(visible.times.length) }} 笔</small

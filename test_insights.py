@@ -13,6 +13,14 @@ import replay_api as api
 
 
 class InsightsTests(unittest.TestCase):
+    def test_board_events(self):
+        prices = np.array([10, 11, 11, 10.99, 11, 10, 11], dtype=np.float32)
+        self.assertEqual(insights.board_events("000001", "A", 10, prices),
+                         [[1, "涨停"], [3, "炸板"], [4, "回封"], [5, "炸板"], [6, "回封"]])
+        self.assertEqual(insights.board_events("300001", "A", 10, prices), [])
+        self.assertEqual(insights.board_events("000001", "ST A", 10, [10.5]), [[0, "涨停"]])
+        self.assertEqual(insights.board_events("000001", "A", 0, prices), [])
+
     def setUp(self):
         t = np.datetime64("2026-12-23T09:30:00","ns") + np.array([0,1,2,3,4,4,6])*10**9
         tape = t, np.array([10,11,10,11,10,11,10]), np.arange(1,8), 10
@@ -33,12 +41,53 @@ class InsightsTests(unittest.TestCase):
         self.q.second = 34200
         self.assertEqual(insights.mood(self.e,self.q)["hit"],0)
 
+    def test_board_pools_ladder_and_rewind(self):
+        history = {
+            "2026-12-22": {"000001": True, "000002": True},
+            "2026-12-21": {"000001": True, "000002": False},
+            "2026-12-18": {"000001": False},
+        }
+        self.e.stock_name_map = {}
+        snap = {"stocks": {"000001": {"pct_change": 10.}}}
+        def at(second):
+            self.q.second = second
+            return insights.mood(self.e, self.q, snap, {"000001": ["A", "A", "B"]})
+        with patch.object(insights, "prior_limits", return_value=history):
+            opened = at(34206)
+            self.assertEqual(opened["broken"], ["000001"])
+            self.assertEqual(opened["pool"][0]["breaks"], 3)
+            self.assertEqual(opened["groups"], [])
+            sealed = at(34204)
+            self.assertEqual(sealed["curve"][-1], [34204, 1, 0, 0])
+            self.assertEqual(sealed["ladder"], [("000001", 3)])
+            self.assertEqual(sealed["pool"][0], dict(code="000001", first=34201,
+                last=34204, breaks=2, level=3, sealed=True, partial=False, pct=10.))
+            self.assertEqual([g["count"] for g in sealed["groups"]], [1, 1])
+            self.assertTrue(sealed["previous"][0]["promoted"])
+            self.assertIsNone(sealed["previous"][1]["pct"])
+            earlier = at(34200)
+            self.assertEqual(earlier["pool"], [])
+            self.assertEqual(earlier["curve"][-1], [34200, 0, 0, 0])
+
+    def test_above_upper_is_not_a_seal(self):
+        self.e.fast_data_cache["000001"][1][:] = 15
+        self.assertEqual(insights.mood(self.e, self.q)["hit"], 0)
+
     def test_threshold_reentry(self):
         self.q.limits = False
         self.q.rise = 5
         self.assertEqual(len(insights.interval(self.e,self.q)[1]),3)
         self.q.amount = 10000
         self.assertFalse(insights.interval(self.e,self.q)[1])
+
+    def test_inconsistent_close(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tick_data.parquet"
+            pd.DataFrame(dict(stock_code=["000001", "000002", "000001"],
+                              price=[10., 11., 12.], pre_close=[10., 11., 12.],
+                              datetime=[pd.Timestamp("2026-12-23 10:00")] * 3)).to_parquet(path)
+            _, issues = insights.audit(path, self.q.day)
+            self.assertEqual(issues["昨收不一致"], ["000001"])
 
     def test_repair(self):
         with TemporaryDirectory() as tmp, patch.object(api,"root",Path(tmp)):

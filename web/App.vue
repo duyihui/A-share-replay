@@ -1,32 +1,53 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import DailyLibrary from "./DailyLibrary.vue";
 import Stock from "./Stock.vue";
 import Market from "./Market.vue";
 import Downloads from "./Downloads.vue";
+import Watchlist from "./Watchlist.vue";
+import Training from "./Training.vue";
+import { training } from "./training";
+import { desk, fields, labels, visible, defaults, restore, saveLayout, backup,
+  drag, star, currentGroup, storageError, type Column } from "./desk";
 import { useReplay, color, clock, fmt, pct, seconds } from "./replay";
-import { useRanking } from "./sort";
-import type { Quote } from "./replay";
+import { useHoverHold, useRanking } from "./sort";
 const r = useReplay(),
   s = r.settings,
   library = ref(false),
   downloads = ref(false),
   config = ref(false);
-const columns = {
-  stock_name: "股票",
-  price: "现价",
-  pct_change: "涨跌幅",
-  speed: "涨速",
-  volume: "成交量(手)",
-} as const;
-const { sorted, toggle, reset, direction } = useRanking<Quote>(
-  () => r.frame?.leaders ?? [],
-  "pct_change",
-);
-watch(
-  () => s.mode,
-  (mode) => reset(mode === "speed" ? "speed" : "pct_change", mode === "loss"),
-);
+const customize = ref(false), focus = ref(false), saved = ref(false);
+const tableWidth = computed(() => visible.value.reduce((n,k) => n+desk.widths[k], 40));
+function resize(e: PointerEvent, key?: Column) {
+  const start = key ? desk.widths[key] : desk.split;
+  const width = (e.currentTarget as HTMLElement).parentElement!.clientWidth;
+  drag(e, delta => {
+    if (key) desk.widths[key] = Math.min(300, Math.max(62, Math.round(start + delta)));
+    else desk.split = Math.min(58,Math.max(26,Math.round(start + 100 * delta / width)));
+  });
+}
+function fullscreenChanged() {
+  if (!document.fullscreenElement) focus.value = false;
+}
+async function immersive() {
+  if (focus.value) {
+    focus.value = false;
+    if (document.fullscreenElement) await document.exitFullscreen();
+    return;
+  }
+  customize.value = config.value = false;
+  focus.value = true;
+  window.scrollTo(0,0);
+  try { await document.documentElement.requestFullscreen(); }
+  catch { /* Keep the distraction-free layout in embedded browsers. */ }
+}
+watch(desk, () => saved.value = false);
+const { toggle, reset, direction } = useRanking(s.stockOrder);
+const presets = [
+  { label: "涨幅榜", key: "pct_change", ascending: false },
+  { label: "跌幅榜", key: "pct_change", ascending: true },
+  { label: "涨速榜", key: "speed", ascending: false },
+] as const;
 const metrics = [
   ["成交个股", "total_stocks", ""],
   ["上涨", "up_count", "up"],
@@ -45,16 +66,22 @@ const marks = computed(() => [
   ),
 ]);
 const previous = ref<Record<string, number>>({});
+const { held, rows: leaders, hold, release } = useHoverHold(() => r.frame?.leaders ?? [], [
+  () => r.playing, () => r.day, () => r.wide, () => s.stockOrder.key,
+  () => s.stockOrder.ascending, () => s.rank_count, downloads, library,
+]);
 watch(
   () => r.frame,
   (next, old) => {
     previous.value =
-      old && next && next.second > old.second
+      old && next && next.second > old.second &&
+      next.ranking?.every((value, i) => value === old.ranking?.[i])
         ? Object.fromEntries(old.leaders.map((x, i) => [x.stock_code, i]))
         : {};
   },
 );
 function movement(c: string) {
+  if (held.value) return "";
   if (!Object.keys(previous.value).length) return "";
   if (!(c in previous.value)) return "新";
   const d =
@@ -62,17 +89,33 @@ function movement(c: string) {
     (r.frame?.leaders.findIndex((x) => x.stock_code === c) ?? 0);
   return d > 0 ? "↑" + d : d < 0 ? "↓" + -d : "";
 }
-async function resume() {
-  const point = r.saved;
-  if (!point) return;
-  await r.chooseDay(point.day);
-  r.seek(point.at);
-  r.saved = undefined;
+const speeds = [1, 5, 10, 30, 60, 120, 300, 600];
+function shortcut(e: KeyboardEvent) {
+  if (e.key === "Escape" && focus.value && !document.fullscreenElement) focus.value = false;
+  if (library.value || downloads.value || r.loading || !r.stocks.length ||
+      r.full || r.ticks || seconds(r.start) >= seconds(r.end) ||
+      e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
+      (e.target instanceof HTMLElement &&
+        (e.target.isContentEditable || e.target.closest("input,select,textarea,summary,[role=dialog]")))) return;
+  if (e.code === "Space") {
+    if (e.target instanceof Element && e.target.closest("button,a")) return;
+    if (!e.repeat) r.play();
+  } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    r.step((e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 60 : 10));
+  } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    const index = speeds.indexOf(r.speed) + (e.key === "ArrowUp" ? 1 : -1);
+    r.speed = speeds[index] ?? r.speed;
+  } else return;
+  e.preventDefault();
 }
+onMounted(() => window.addEventListener("keydown", shortcut));
+onUnmounted(() => window.removeEventListener("keydown", shortcut));
+onMounted(() => document.addEventListener("fullscreenchange", fullscreenChanged));
+onUnmounted(() => document.removeEventListener("fullscreenchange", fullscreenChanged));
 r.init();
 </script>
 <template>
-  <header>
+  <header v-show="!focus" class="app-header">
     <div class="row">
       <h1><i>▥</i> 复盘啦</h1>
       <button
@@ -85,6 +128,7 @@ r.init();
         历史复盘</button
       ><button
         :class="{ chosen: library }"
+        :disabled="training.enabled && training.blind"
         @click="
           if (r.playing) r.play();
           downloads = false;
@@ -94,6 +138,7 @@ r.init();
         独立日线</button
       ><button
         :class="{ chosen: downloads }"
+        :disabled="training.enabled && training.blind"
         @click="
           library = false;
           downloads = true;
@@ -101,14 +146,42 @@ r.init();
       >
         数据下载
       </button>
-      <small class="right">A 股 · 本地行情</small>
+      <div class="right row tools">
+        <button :aria-pressed="desk.dark" @click="desk.dark=!desk.dark">{{ desk.dark ? "浅色模式" : "深色模式" }}</button>
+        <template v-if="!library && !downloads">
+          <button :class="{chosen:desk.showList}" @click="desk.showList=!desk.showList">★ 自选 {{ currentGroup.codes.length }}</button>
+          <button :class="{chosen:customize}" @click="customize=!customize">布局设置</button>
+          <button @click="immersive">全屏复盘</button>
+        </template>
+      </div>
     </div>
   </header>
-  <main>
+  <main :class="{immersive:focus}">
+    <p class="up" v-if="storageError">{{ storageError }}</p>
     <p v-if="r.error" class="up">{{ r.error }}</p>
     <DailyLibrary v-if="library" />
     <Downloads v-else-if="downloads" />
     <template v-else>
+      <section v-if="customize" class="panel custom">
+        <div class="row wrap">
+          <h2>布局设置</h2>
+          <label><input type="checkbox" v-model="desk.compact" />紧凑模式</label>
+          <button class="right" @click="saveLayout(); saved=true">{{ saved ? "已保存" : "保存布局" }}</button>
+          <button :disabled="!backup" @click="backup && restore(backup)">恢复已存布局</button>
+          <button @click="restore(defaults())">默认布局</button>
+          <button @click="customize=false">完成</button>
+        </div>
+        <div class="row wrap">
+          <b>榜单字段</b>
+          <label v-for="k in fields" :key="k">
+            <input type="checkbox" :checked="visible.includes(k)" :disabled="k==='stock_name'"
+              @change="desk.hidden = visible.includes(k) ? [...desk.hidden,k] : desk.hidden.filter(x=>x!==k)" />
+            {{ labels[k] }}
+          </label>
+          <small>拖动表头右边缘调整列宽，拖动面板分隔线调整比例。双击还原。</small>
+        </div>
+        <small>当前设置自动保存在本浏览器。保存布局可额外保留一份快照，恢复时不影响自选股。</small>
+      </section>
       <section class="panel controls">
         <div class="row wrap">
           <select
@@ -118,7 +191,8 @@ r.init();
           >
             <option v-for="d in r.dates.days">{{ d }}</option>
           </select>
-          <strong class="clock">{{ clock(r.now) }}</strong>
+          <strong class="clock">{{ r.now ? clock(r.preview ?? r.now) : "--:--:--" }}</strong>
+          <small v-if="r.preview != null">松开跳转</small>
           <button
             class="primary"
             :disabled="
@@ -131,28 +205,37 @@ r.init();
             {{ r.playing ? "暂停" : "播放" }}
           </button>
           <button @click="r.seek(seconds(r.start))">重置</button>
+          <button :class="{chosen:training.enabled}" :aria-pressed="training.enabled"
+            @click="training.enabled=!training.enabled; r.full=false">模拟训练</button>
+          <small v-if="r.restored === r.now && !r.playing">已续播</small>
           <input
             type="range"
             aria-label="复盘时间轴"
             list="events"
             :min="r.minimum"
             :max="seconds(r.end)"
-            :value="r.now"
-            @input="r.seek(+($event.target as HTMLInputElement).value)"
+            :disabled="r.loading || !r.stocks.length"
+            :value="r.preview ?? r.now"
+            @input="r.scrub(+($event.target as HTMLInputElement).value)"
+            @change="r.seek(+($event.target as HTMLInputElement).value)"
+            @pointercancel="r.seek(r.now)"
+            @blur="r.preview != null && r.seek(r.preview)"
           />
           <datalist id="events">
             <option v-for="t in marks" :value="t" :key="t" />
           </datalist>
           <select v-model.number="r.speed" aria-label="倍速">
-            <option v-for="v in [1, 5, 10, 30, 60, 120, 300, 600]" :value="v">
+            <option v-for="v in speeds" :value="v">
               {{ v }}×
             </option>
           </select>
           <button @click="config = !config">
             回放设置 {{ config ? "−" : "+" }}
           </button>
+          <button v-if="focus" @click="immersive">退出全屏</button>
         </div>
         <div class="row wrap" v-if="config">
+          <small>空格 播放/暂停 · ← → 跳转 10 秒 · Shift + ← → 跳转 1 分钟 · ↑ ↓ 调整倍速</small>
           <label>开始 <input type="time" step="1" v-model="r.start" /></label
           ><label>结束 <input type="time" step="1" v-model="r.end" /></label>
           <label
@@ -222,12 +305,7 @@ r.init();
               }}</label
             >
           </details>
-          <button
-            v-if="r.saved && r.dates.days.includes(r.saved.day)"
-            @click="resume"
-          >
-            恢复 {{ r.saved.day }} {{ clock(r.saved.at) }}
-          </button>
+          <label><input type="checkbox" v-model="r.restoreDaily" />按交易日恢复进度</label>
           <small
             v-if="
               s.pause &&
@@ -260,24 +338,23 @@ r.init();
           </div>
         </div>
       </section>
+      <Training v-if="training.enabled" />
+      <Watchlist v-if="desk.showList" />
       <p v-if="r.loading">正在加载 {{ r.day }} 行情…</p>
       <p v-else-if="!r.day">暂无本地行情，请先下载数据。</p>
       <div
         class="workspace"
-        :style="r.wide ? { gridTemplateColumns: '1fr' } : {}"
+        :style="r.wide ? { gridTemplateColumns: '1fr' } : { '--split': desk.split+'%' }"
       >
         <section v-show="!r.wide" class="panel ranking">
           <div class="row">
             <h2>个股排行</h2>
+            <small v-if="held" class="held-label">已固定 {{ clock(held.at) }} · 移开鼠标恢复</small>
             <div class="right">
               <button
-                v-for="(label, k) in {
-                  gain: '涨幅榜',
-                  loss: '跌幅榜',
-                  speed: '涨速榜',
-                }"
-                :class="{ active: s.mode === k }"
-                @click="s.mode = k"
+                v-for="{ label, key, ascending } in presets"
+                :class="{ active: s.stockOrder.key === key && s.stockOrder.ascending === ascending }"
+                @click="reset(key, ascending)"
               >
                 {{ label }}
               </button>
@@ -306,22 +383,28 @@ r.init();
             </label>
           </div>
           <div class="scroll ranks">
-            <table>
+            <table :style="{width:tableWidth+'px', minWidth:'100%', tableLayout:'fixed'}">
+              <colgroup>
+                <col style="width:40px" />
+                <col v-for="k in visible" :key="k" :style="{width:desk.widths[k]+'px'}" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>#</th>
                   <th
-                    v-for="(label, k) in columns"
+                    v-for="k in visible"
                     :key="k"
                     :aria-sort="direction(k)"
                   >
-                    <button class="sort" @click="toggle(k)">{{ label }}</button>
+                    <button class="sort" @click="toggle(k)">{{ labels[k] }}</button>
+                    <span class="column-grip" :title="'调整'+labels[k]+'列宽'"
+                      @pointerdown.prevent="resize($event,k)" @dblclick="desk.widths[k]=defaults().widths[k]"></span>
                   </th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody @pointerenter="hold($event, r.playing, r.now)" @pointerleave="release" @pointercancel="release">
                 <tr
-                  v-for="(x, i) in sorted"
+                  v-for="(x, i) in leaders"
                   :key="x.stock_code"
                   :class="{ selected: r.code === x.stock_code }"
                   @click="r.select(x.stock_code)"
@@ -329,33 +412,41 @@ r.init();
                   <td>
                     {{ i + 1 }}
                     <small
-                      title="相对上次行情的原榜排名变化"
+                      title="相对上一帧的同榜排名变化"
                       :class="
                         movement(x.stock_code).startsWith('↓') ? 'down' : 'up'
                       "
                       >{{ movement(x.stock_code) }}</small
                     >
                   </td>
-                  <td>
+                  <td :title="x.stock_name">
+                    <button class="star" :class="{marked:currentGroup.codes.includes(x.stock_code)}"
+                      :aria-label="'自选 '+x.stock_code" :aria-pressed="currentGroup.codes.includes(x.stock_code)"
+                      @click.stop="star(x.stock_code)">{{ currentGroup.codes.includes(x.stock_code) ? '★' : '☆' }}</button>
                     <button class="link">{{ x.stock_name }}</button><small>{{
                       x.stock_code
                     }}</small>
                   </td>
-                  <td>{{ x.price.toFixed(2) }}</td>
-                  <td :class="color(x.pct_change)">{{ pct(x.pct_change) }}</td>
-                  <td :class="color(x.speed)">
+                  <td v-if="visible.includes('price')">{{ x.price.toFixed(2) }}</td>
+                  <td v-if="visible.includes('pct_change')" :class="color(x.pct_change)">{{ pct(x.pct_change) }}</td>
+                  <td v-if="visible.includes('speed')" :class="color(x.speed)">
                     {{
                       r.frame?.speed_percent
                         ? pct(x.speed)
                         : (x.speed?.toFixed(2) ?? "—")
                     }}
                   </td>
-                  <td>{{ fmt(x.volume) }}</td>
+                  <td v-if="visible.includes('volume')">{{ fmt(x.volume) }}</td>
                 </tr>
               </tbody>
             </table>
           </div>
         </section>
+        <div v-if="!r.wide" class="divider" role="separator" tabindex="0" aria-orientation="vertical"
+          aria-label="调整榜单宽度" :aria-valuenow="desk.split" aria-valuemin="26" aria-valuemax="58"
+          @pointerdown.prevent="resize($event)" @dblclick="desk.split=34"
+          @keydown.left.prevent.stop="desk.split=Math.max(26,desk.split-1)"
+          @keydown.right.prevent.stop="desk.split=Math.min(58,desk.split+1)"></div>
         <Stock />
       </div>
       <Market />

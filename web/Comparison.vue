@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, watchEffect } from "vue";
-import { useReplay, tradeCount, fmt, clock, pct, color } from "./replay";
+import { useReplay, tradeCount, fmt, clock, pct, color, chartInk } from "./replay";
+import { desk } from "./desk";
 
+import { markers } from "./training";
 const r = useReplay();
+const props = defineProps<{ showBoards: boolean }>();
 const canvas = ref<HTMLCanvasElement>();
 const width = ref(700);
 const cursor = ref<number>();
@@ -37,7 +40,13 @@ const cellHeight = computed(() =>
   zoom.value ? 435 : r.cells >= 6 ? 204 : 246,
 );
 function activate(e: MouseEvent) {
-  if (!r.grid) return;
+  if (!r.grid || e.shiftKey) {
+    const local = e.offsetX % cellWidth.value;
+    if (local < left || local > cellWidth.value - right) return;
+    move(e);
+    r.seek(pointerTime.value);
+    return;
+  }
   const item =
     displayed.value[
       Math.floor(e.offsetY / cellHeight.value) * columns.value +
@@ -81,15 +90,13 @@ function x(t: number) {
     left + ((t - start) / (end - start)) * (cellWidth.value - left - right)
   );
 }
-const hoverTime = computed(() => {
+const pointerTime = computed(() => {
   if (cursor.value === undefined) return until.value;
   const { start, end } = range.value;
-  return Math.min(
-    until.value,
-    wall(Math.round(start + cursor.value * (end - start))),
-  );
+  return wall(Math.round(start + cursor.value * (end - start)));
 });
-function move(e: PointerEvent) {
+const hoverTime = computed(() => Math.min(until.value, pointerTime.value));
+function move(e: MouseEvent) {
   const pos =
     ((e.offsetX % cellWidth.value) - left) / (cellWidth.value - left - right);
   cursor.value = Math.min(1, Math.max(0, pos));
@@ -101,7 +108,7 @@ const series = computed(() =>
       ? tradeCount(tape.times, wall(range.value.start) - 1)
       : 0;
     const base = tape?.close || tape?.prices[0] || 1;
-    return { code, stroke, tape, count, first, base };
+    return { code, stroke:chartInk(stroke), tape, count, first, base };
   }),
 );
 const rows = computed(() =>
@@ -149,6 +156,8 @@ const averages = new WeakMap<
   { lots: number; amount: number; values: number[] }
 >();
 function paint() {
+  const dark = desk.dark, muted = dark ? "#afc0d7" : "#65748b";
+  const red = dark ? "#ff7783" : "#c93342", green = dark ? "#46d5a3" : "#00825d";
   const el = canvas.value;
   if (!el || el.clientWidth < 100) return;
   width.value = el.clientWidth;
@@ -171,7 +180,7 @@ function paint() {
     y1: number,
     x2: number,
     y2: number,
-    stroke = "#e6edf4",
+    stroke = dark ? "#304259" : "#e6edf4",
   ) {
     ctx.strokeStyle = stroke;
     ctx.lineWidth = 1;
@@ -192,11 +201,11 @@ function paint() {
         Math.floor(index / columns.value) * cellHeight.value,
       );
       const active = items[0].code === r.code;
-      ctx.fillStyle = active ? "#f3f8ff" : "#fbfcfe";
+      ctx.fillStyle = dark ? (active ? "#203653" : "#111d2f") : active ? "#f3f8ff" : "#fbfcfe";
       ctx.beginPath();
       ctx.roundRect(3, 3, w - 6, cellHeight.value - 6, 8);
       ctx.fill();
-      ctx.strokeStyle = active ? "#7ba6e1" : "#dfe6ee";
+      ctx.strokeStyle = active ? "#7ba6e1" : dark ? "#304259" : "#dfe6ee";
       ctx.stroke();
     }
     const top = r.grid ? 43 : split.value ? index * panelHeight + 32 : 14;
@@ -240,10 +249,10 @@ function paint() {
       ctx.textAlign = "right";
       ctx.fillStyle =
         !r.grid || !row.change
-          ? "#243953"
+          ? (dark ? "#dfe8f5" : "#243953")
           : row.change > 0
-            ? "#c93342"
-            : "#00825d";
+            ? red
+            : green;
       ctx.fillText(
         row.change === undefined
           ? row.status!
@@ -259,14 +268,14 @@ function paint() {
         py = y(v);
       line(left, py, w - right, py, i === 0 ? "#92a4bc" : undefined);
       ctx.textAlign = "right";
-      ctx.fillStyle = i > 0 ? "#c93342" : i < 0 ? "#00825d" : "#65748b";
+      ctx.fillStyle = i > 0 ? red : i < 0 ? green : muted;
       ctx.fillText(v.toFixed(2) + "%", left - 6, py + 4);
     }
     for (const m of range.value.marks) {
       const px = x(m);
       line(px, top, px, bottom);
       ctx.textAlign = "center";
-      ctx.fillStyle = "#65748b";
+      ctx.fillStyle = muted;
       const label = r.detail
         ? clock(wall(m))
         : m === 41400
@@ -287,7 +296,7 @@ function paint() {
           });
         }
         const peak = Math.max(1, ...Array.from(bins.values(), (b) => b.volume));
-        ctx.fillStyle = "#65748b";
+        ctx.fillStyle = muted;
         ctx.textAlign = "right";
         ctx.fillText("量", left - 6, bottom + 28);
         for (const [col, b] of bins) {
@@ -308,7 +317,7 @@ function paint() {
     for (const { code, stroke, tape, first, count, base } of items) {
       if (!tape || !count) continue;
       if (r.grid && average.value) {
-        ctx.strokeStyle = "#c18010";
+        ctx.strokeStyle = dark ? "#ffbd67" : "#c18010";
         ctx.lineWidth = 1.35;
         ctx.beginPath();
         let state = averages.get(tape);
@@ -344,12 +353,31 @@ function paint() {
       const py = y((tape.prices[count - 1] / base - 1) * 100);
       ctx.lineTo(x(trading(until.value)), py);
       ctx.stroke();
+      for (const f of markers(code,r.day,r.now)) {
+        const buy=f.side==="买入";
+        ctx.save();
+        ctx.fillStyle=buy ? red : "#00835b";
+        ctx.font="bold 14px system-ui";
+        ctx.fillText(buy?"B":"S",x(trading(f.at)),y((f.price/100/base-1)*100));
+        ctx.restore();
+      }
+      if (props.showBoards) {
+        for (const [i, label] of tape.boards ?? []) {
+          if (i < first || i >= count) continue;
+          ctx.fillStyle = label === "炸板" ? (dark ? "#ffbd67" : "#b56309")
+            : label === "回封" ? (dark ? "#d4a1ff" : "#7651bb") : red;
+          ctx.beginPath();
+          ctx.arc(x(trading(tape.times[i])), y((tape.prices[i] / base - 1) * 100), 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
     }
     if (cursor.value !== undefined) {
       ctx.setLineDash([4, 3]);
       line(px, top, px, bottom, "#65748b");
-      const value = rows.value[index]?.change;
-      if (r.grid && value !== undefined)
+      const value = split.value ? rows.value[index]?.change :
+        rows.value.find(row => row.code === r.code)?.change;
+      if (value !== undefined)
         line(left, y(value), w - right, y(value), "#8799af");
       ctx.setLineDash([]);
     }
@@ -370,7 +398,7 @@ function paint() {
     for (let i = series.value.length; i < (zoom.value ? 1 : r.cells); i++) {
       const x = (i % columns.value) * w,
         y = Math.floor(i / columns.value) * cellHeight.value;
-      ctx.fillStyle = "#f6f8fb";
+      ctx.fillStyle = dark ? "#1b2b42" : "#f6f8fb";
       ctx.fillRect(x + 4, y + 4, w - 8, cellHeight.value - 8);
       ctx.fillStyle = "#718398";
       ctx.textAlign = "center";
@@ -399,7 +427,7 @@ onUnmounted(() => observer.disconnect());
           <option value="shared">统一涨跌幅</option>
           <option value="fixed">涨跌停参考范围</option>
         </select>
-        <label style="color: #a36500"
+        <label style="color: var(--amber)"
           ><input type="checkbox" v-model="average" />均价</label
         >
         <button @click="fullscreen">切换全屏</button>
@@ -415,6 +443,9 @@ onUnmounted(() => observer.disconnect());
         <option value="split">上下分图</option>
         <option value="overlay">叠加对比</option>
       </select>
+      <small v-if="!r.grid">点击跳转并暂停</small>
+      <small v-if="showBoards">红 · 涨停　橙 · 炸板　紫 · 回封</small>
+      <small v-if="pointerTime > until">可跳至 {{ clock(pointerTime) }}</small>
       <strong class="right">{{ clock(hoverTime) }}</strong>
     </div>
     <canvas
@@ -422,7 +453,6 @@ onUnmounted(() => observer.disconnect());
       :style="{ height: chartHeight + 'px' }"
       aria-label="多股分时涨跌幅对比"
       @click="activate"
-      @click.shift="r.seek(hoverTime)"
       @dblclick="enlarged = !enlarged"
       @pointermove="move"
       @pointerleave="cursor = undefined"

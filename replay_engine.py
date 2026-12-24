@@ -9,10 +9,9 @@ import numpy as np
 from pathlib import Path
 from datetime import datetime, time, timedelta
 import logging
-from heapq import nlargest
+from heapq import nlargest, nsmallest
 from replay_cache import StockFrames, load_day, stamp
 from typing import Dict, List, Tuple, Optional
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from config import SECTOR_MAPPING_CONFIG
@@ -48,9 +47,9 @@ class ReplayEngine:
         self.stock_cache = {}  # 股票实时数据缓存
         self.sector_cache = {}  # 板块实时数据缓存
         
-        # 快照缓存（LRU缓存，最多保存100个时间点的快照）
+        # Bound memory when jumping across the day (each frame contains thousands of rows).
         self.snapshot_cache = {}  # {time_key: snapshot_data}
-        self.snapshot_cache_size = 100
+        self.snapshot_cache_size = 24
         self.snapshot_cache_order = []  # LRU 顺序记录
         
         # 加载股票信息
@@ -252,7 +251,7 @@ class ReplayEngine:
             logging.warning(f"加载 {stock_code} 失败: {e}")
             return (stock_code, None)
     
-    def load_all_stocks_parallel(self, max_workers: int = 8, progress_callback=None) -> int:
+    def load_all_stocks_parallel(self, max_workers: int = 8, progress_callback=None, *, retain=True) -> int:
         """
         多线程并行加载所有股票数据
         
@@ -274,7 +273,7 @@ class ReplayEngine:
         
         if tick_data_file.exists():
             logging.info(f"⚡ 检测到优化格式，使用快速加载: {tick_data_file}")
-            result, self.cache_mode = load_day(tick_data_file)
+            result, self.cache_mode = load_day(tick_data_file, retain=retain)
             if result is None:
                 return self._load_from_single_file(tick_data_file, progress_callback)
             table, spans, names, fast = result
@@ -460,15 +459,20 @@ class ReplayEngine:
         
         self.current_time = target_time
         
-        # 初始化索引缓存
-        if not hasattr(self, 'index_cache'):
-            self.index_cache = {code: 0 for code in self.fast_data_cache.keys()}
-        
-        # 检测时间回退，重置索引缓存
-        if hasattr(self, 'last_snapshot_time') and target_time < self.last_snapshot_time:
-            self.index_cache = {code: 0 for code in self.fast_data_cache.keys()}
-        
-        self.last_snapshot_time = target_time
+        # Keep the cursor separate from the LRU: a cache hit need not move it.
+        if getattr(self, '_cursor_source', None) is not self.fast_data_cache:
+            self._cursor_source = self.fast_data_cache
+            self._quotes = {}
+            self._streams = []
+            for code, (times, prices, volumes, close) in self.fast_data_cache.items():
+                if not len(times):
+                    continue
+                ns = times.astype('datetime64[ns]', copy=False).view('i8')
+                opening = prices[0]
+                change = (opening - close) / close * 100 if close > 0 else 0.
+                limits = bounds(code, self.get_stock_name(code), close) if np.isfinite(close) and close > 0 else None
+                self._streams.append((code, ns, prices, volumes, close, float(opening), float(change), limits))
+        quotes = self._quotes
         
         snapshot = {
             'time': target_time,
@@ -483,51 +487,21 @@ class ReplayEngine:
             }
         }
         
-        # 转换为 numpy.datetime64[ns] 以匹配 Pandas 的默认精度
-        target_np = np.array(target_time, dtype='datetime64[ns]')
+        target_np = np.datetime64(target_time, 'ns').view('i8')
         
-        # 遍历极速缓存 (Pure NumPy Loop)
-        # 这里的 items() 迭代速度远快于 DataFrame 的 items 或 iterrows
-        for stock_code, (times, price_vals, vol_vals, pre_close) in self.fast_data_cache.items():
-            if len(times) == 0:
-                continue
+        for stock_code, times, price_vals, vol_vals, pre_close, open_price, open_pct_change, limits in self._streams:
 
-            # 获取上次查找的索引位置
-            last_idx = self.index_cache.get(stock_code, 0)
-            
-            # --- 极速索引查找 ---
-            # 优化逻辑：智能切换线性扫描和二分查找
-            # 1. 正常回放（时间微增）：只能线性扫描（非常快）
-            # 2. 拖动滑块（大幅跳转）：强制二分查找（避免数千次循环）
-            
-            should_scan_linearly = False
-            
-            if last_idx < len(times) and target_np >= times[last_idx]:
-                # 只有当目标时间在当前位置的"附近"时，才使用线性扫描
-                # 设定阈值：例如检查往后20个点的位置
-                lookahead = 20
-                if last_idx + lookahead >= len(times):
-                    # 剩余数据不足20个，直接线性扫完
-                    should_scan_linearly = True
-                elif times[last_idx + lookahead] >= target_np:
-                    # 如果往后20个点的时间已经超过目标时间，说明目标就在这20个点之内
-                    # 此时线性扫描比二分查找更快
-                    should_scan_linearly = True
-                # else: 目标在20个点之外，意味着发生了较大跨度跳转 -> 使用二分查找
-            
-            if should_scan_linearly:
-                # 向前线性扫描
-                idx = last_idx
-                # 使用 numpy 的逐元素比较通常比 python 循环快，但在小范围内 Python 循环 overhead 也不大
-                # 为了极致性能，保持原逻辑但有范围限制
-                while idx + 1 < len(times) and times[idx + 1] <= target_np:
-                    idx += 1
-            else:
-                # 时间回退或大幅度跳跃，使用二分查找
-                idx = np.searchsorted(times, target_np, side='right') - 1
-            
-            # 更新索引缓存
-            self.index_cache[stock_code] = max(0, idx)
+            # Reuse a quote only inside its exact tick interval, even after a seek.
+            cached = quotes.get(stock_code)
+            if cached is not None:
+                lower, upper, row, direction, limit = cached
+                if lower <= target_np and (upper is None or target_np < upper):
+                    snapshot['stocks'][stock_code] = row.copy()
+                    snapshot['stats'][direction] += 1
+                    if limit:
+                        snapshot['stats'][limit] += 1
+                    continue
+            idx = times.searchsorted(target_np, side='right') - 1
             
             if idx >= 0:
                 # 直接访问 NumPy 数组 (极快)
@@ -539,13 +513,8 @@ class ReplayEngine:
                 # 计算涨跌幅
                 if pre_close > 0:
                     pct_change = (current_price - pre_close) / pre_close * 100
-                    # 计算开盘涨跌幅 (使用当日前几笔作为开盘价)
-                    open_price = price_vals[0]
-                    open_pct_change = (open_price - pre_close) / pre_close * 100
                 else:
-                    open_price = price_vals[0]
                     pct_change = 0.0
-                    open_pct_change = 0.0
                 
                 snapshot['stocks'][stock_code] = {
                     'price': float(current_price),
@@ -555,22 +524,21 @@ class ReplayEngine:
                     'open_pct_change': float(open_pct_change),
                 }
                 
-                # 统计涨跌
-                if pct_change > 0.001:
-                    snapshot['stats']['up_count'] += 1
-                elif pct_change < -0.001:
-                    snapshot['stats']['down_count'] += 1
-                else:
-                    snapshot['stats']['flat_count'] += 1
-                
-                if not np.isfinite(pre_close) or pre_close <= 0:
-                    continue
-                limit_up, limit_down = bounds(stock_code, self.get_stock_name(stock_code),pre_close)
-                cents = round(float(current_price)*100)
-                if cents >= limit_up:
-                    snapshot['stats']['limit_up_count'] += 1
-                elif cents <= limit_down:
-                    snapshot['stats']['limit_down_count'] += 1
+                direction = ('up_count' if pct_change > 0.001 else
+                             'down_count' if pct_change < -0.001 else 'flat_count')
+                snapshot['stats'][direction] += 1
+                limit = None
+                if limits:
+                    limit_up, limit_down = limits
+                    cents = round(float(current_price)*100)
+                    if cents == limit_up:
+                        limit = 'limit_up_count'
+                    elif cents == limit_down:
+                        limit = 'limit_down_count'
+                    if limit:
+                        snapshot['stats'][limit] += 1
+                upper = times[idx + 1] if idx + 1 < len(times) else None
+                quotes[stock_code] = (times[idx], upper, snapshot['stocks'][stock_code].copy(), direction, limit)
         
         snapshot['stats']['total_stocks'] = len(snapshot['stocks'])
         
@@ -587,7 +555,8 @@ class ReplayEngine:
         
         return snapshot
     
-    def stock_leaders(self, snapshot, mode, limit=20, *, speed_percent=False, window=5):
+    def stock_leaders(self, snapshot, mode, limit=20, *, speed_percent=False, window=5,
+                      sort_by=None, ascending=False):
         """Select leaders across the whole snapshot before formatting any rows."""
         stocks = snapshot['stocks']
         now = snapshot['time']
@@ -604,13 +573,17 @@ class ReplayEngine:
                 return np.nan
             return (round(stocks[code]['price']*100)-round(base*100))*100 / round(denominator*100)
 
-        if mode == 'speed':
+        if sort_by is None:
+            sort_by = 'speed' if mode == 'speed' else 'pct_change'
+            ascending = mode == 'loss'
+        select = nsmallest if ascending else nlargest
+        if sort_by == 'speed':
             entries = ((code, speed(code)) for code in stocks)
-            best = nlargest(limit, (pair for pair in entries if np.isfinite(pair[1])),
-                            key=lambda pair: pair[1])
+            best = select(limit, (pair for pair in entries if np.isfinite(pair[1])),
+                          key=lambda pair: pair[1])
         else:
-            sign = -1 if mode == 'loss' else 1
-            codes = nlargest(limit, stocks, key=lambda c: sign * stocks[c]['pct_change'])
+            key = self.get_stock_name if sort_by == 'stock_name' else lambda c: stocks[c][sort_by]
+            codes = select(limit, stocks, key=key)
             best = [(code, speed(code)) for code in codes]
         return pd.DataFrame([
             dict(stock_code=code, stock_name=self.get_stock_name(code),
@@ -648,7 +621,8 @@ class ReplayEngine:
         
         return df
     
-    def calculate_sector_rankings(self, snapshot: Dict, sector_type: str = 'industry', top_n: int = 20) -> pd.DataFrame:
+    def calculate_sector_rankings(self, snapshot: Dict, sector_type: str = 'industry', top_n: int = 20,
+                                  *, sort_by='avg_pct_change', ascending=False) -> pd.DataFrame:
         """
         计算板块涨幅排行 - 优化版
         """
@@ -665,46 +639,58 @@ class ReplayEngine:
         if not snapshot.get('stocks'):
             return pd.DataFrame(columns=['sector', 'avg_pct_change', 'stock_count', 'total_volume', 'sector_type'])
 
-        sector_stats = defaultdict(lambda: {'total_pct': 0.0, 'count': 0, 'volume': 0.0})
-        
-        # 聚合板块数据 (优化循环)
-        for code, data in snapshot['stocks'].items():
-            sectors = sector_map.get(code)
-            if not sectors:
+        stocks = snapshot['stocks']
+        codes = tuple(stocks)
+        cache = self.__dict__.setdefault('sector_cache', {})
+        state = cache.get(sector_type)
+        # Preserve the first-seen order for tied ranks. A debut, rewind or mapping
+        # change can change that order and requires a fresh membership index.
+        if state is None or state['mapping'] is not sector_map or state['codes'] != codes:
+            names, rows, groups = {}, [], []
+            for i, code in enumerate(codes):
+                for name in sector_map.get(code, ()):
+                    rows.append(i)
+                    groups.append(names.setdefault(name, len(names)))
+            ids = np.asarray(groups, dtype=np.intp)
+            state = cache[sector_type] = dict(
+                mapping=sector_map, codes=codes, names=list(names), ids=ids,
+                rows=np.asarray(rows, dtype=np.intp), counts=np.bincount(ids),
+            )
+
+        # Share the numeric columns across all three dimensions of this frame.
+        if getattr(self, '_sector_frame', None) is not stocks:
+            self._sector_columns = (
+                np.fromiter((x['pct_change'] for x in stocks.values()), float, len(codes)),
+                np.fromiter((x.get('volume', 0) for x in stocks.values()), float, len(codes)),
+            )
+            self._sector_frame = stocks
+        for field, values in zip(('pct', 'vol'), self._sector_columns):
+            if state.get(field) is values:
                 continue
-            
-            # 修正异常涨幅贡献
-            stock_pct = data.get('pct_change', 0)
-            if abs(stock_pct) > 30:
-                open_price = data.get('open_price', 0)
-                current_price = data.get('price', 0)
-                stock_pct = ((current_price - open_price) / open_price * 100) if open_price > 0 else 0
-            
-            vol = data.get('volume', 0)
-            
-            for sector in sectors:
-                stat = sector_stats[sector]
-                stat['total_pct'] += stock_pct
-                stat['count'] += 1
-                stat['volume'] += vol
-        
-        # 转化为 DataFrame
-        if not sector_stats:
-            return pd.DataFrame(columns=['sector', 'avg_pct_change', 'stock_count', 'total_volume', 'sector_type'])
-            
-        res = []
-        for sector, stat in sector_stats.items():
-            if stat['count'] > 0:
-                res.append({
-                    'sector': sector,
-                    'avg_pct_change': stat['total_pct'] / stat['count'],
-                    'stock_count': stat['count'],
-                    'total_volume': stat['volume'],
-                    'sector_type': sector_type
-                })
-        
-        df = pd.DataFrame(res)
-        df = df.sort_values('avg_pct_change', ascending=False).head(top_n)
+            rows, ids = state['rows'], state['ids']
+            total = field + '_total'
+            if field in state:
+                changed = values != state[field]
+                if not changed.any():
+                    state[field] = values
+                    continue
+                # Re-sum affected groups in original order to avoid drift after seeks.
+                if changed.sum() < len(codes) // 20:
+                    dirty = np.zeros(len(state['names']), dtype=bool)
+                    dirty[ids[changed[rows]]] = True
+                    mask = dirty[ids]
+                    sums = np.bincount(ids[mask], weights=values[rows[mask]], minlength=len(dirty))
+                    state[total][dirty] = sums[dirty]
+                    state[field] = values
+                    continue
+            state[total] = np.bincount(ids, weights=values[rows])
+            state[field] = values
+
+        df = pd.DataFrame(dict(
+            sector=state['names'], avg_pct_change=state['pct_total'] / state['counts'],
+            stock_count=state['counts'], total_volume=state['vol_total'], sector_type=sector_type,
+        ))
+        df = df.sort_values(sort_by, ascending=ascending, kind='stable').head(top_n)
         df = df.reset_index(drop=True)
         df.index += 1
         

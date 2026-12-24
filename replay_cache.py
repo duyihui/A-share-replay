@@ -1,7 +1,6 @@
 """Per-day Arrow cache. Only immutable market data is shared across sessions."""
 from collections import OrderedDict
 from collections.abc import Mapping
-from functools import lru_cache
 import json
 import logging
 from pathlib import Path
@@ -16,6 +15,7 @@ import pyarrow.parquet as pq
 
 _days = OrderedDict()
 _lock = RLock()
+PENDING = ".pending-merge"
 
 
 def stamp(path):
@@ -32,7 +32,7 @@ class StockFrames(Mapping):
     def __init__(self, table, spans):
         self.table = table
         self.spans = spans
-        self._frame = lru_cache(maxsize=8)(self._read)
+        self._frames = OrderedDict()
 
     def _read(self, code):
         start, end = self.spans[code]
@@ -43,7 +43,12 @@ class StockFrames(Mapping):
         return part.to_pandas()
 
     def __getitem__(self, code):
-        return self._frame(code)
+        if code not in self._frames:
+            self._frames[code] = self._read(code)
+            if len(self._frames) > 8:
+                self._frames.popitem(last=False)
+        self._frames.move_to_end(code)
+        return self._frames[code]
 
     def __iter__(self):
         return iter(self.spans)
@@ -60,6 +65,10 @@ def build(path):
     if any(table[k].null_count for k in required):
         return None
     codes = table['stock_code'].chunk(0)
+    # Recent Pandas exports use microseconds. Normalize before integer comparisons.
+    if table['datetime'].type == pa.timestamp('us'):
+        table = table.set_column(table.column_names.index('datetime'), 'datetime',
+                                 table['datetime'].cast(pa.timestamp('ns')))
     if (not pa.types.is_dictionary(codes.type)
             or table['datetime'].type != pa.timestamp('ns')
             or table['vol'].type != pa.int32()
@@ -138,12 +147,12 @@ def save(file, table):
         path.unlink(missing_ok=True)
 
 
-def load_day(path):
+def load_day(path, *, retain=True):
     with _lock:
         key = stamp(path)
         if key in _days:
             _days.move_to_end(key)
-            return _days[key], 'memory'
+            return (_days[key] if retain else _days.pop(key)), 'memory'
         file = path.parent / '.cache' / f'replay-v1-{key[1]}-{key[2]}.arrow'
         mode = 'disk'
         try:
@@ -164,6 +173,8 @@ def load_day(path):
                         old.unlink()
             except OSError as exc:
                 logging.warning('复盘缓存无法写入或清理: %s', exc)
+        if not retain:  # The Web service already retains the engine owning this table.
+            return result, mode
         _days[key] = result
         budget = min(psutil.virtual_memory().available // 3, 2 * 1024**3)
         while len(_days) > 3 or sum(v[0].nbytes for v in _days.values()) > budget:

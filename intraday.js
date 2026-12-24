@@ -17,12 +17,19 @@ export default function render({parentElement, data}) {
         tbody tr:hover,.latest{background:#edf5ff;color:#203857}
         .spacer td{padding:0;border:0}
         .compact{flex-direction:column;gap:6px}.compact .list{width:100%;min-width:0;height:142px}
+        .dark .list,.dark td,.dark th{border-color:#304259}
+        .dark th{background:#1b2b42;color:#afc0d7}
+        .dark tbody tr:hover,.dark .latest{background:#223e5e;color:#e8f2ff}
+        .dense td{height:23px;font-size:11px}
       </style>
       <div class="graph"><canvas role="img" aria-label="分时价格与成交量"></canvas></div>
       <div class="list"><table style="min-width:314px"><thead><tr><th>回放时间</th><th>成交价</th><th>成交量(手)</th><th>买卖</th></tr></thead><tbody></tbody></table></div>`;
     parentElement.appendChild(root);
   }
   const canvas = root.querySelector("canvas"), body = root.querySelector("tbody");
+  root.classList.toggle("dark",!!data.dark);
+  root.classList.toggle("dense",!!data.compact);
+  const rowHeight=data.compact?23:29;
   const {times, prices, volumes, sides, close, limit, title, detail} = data;
   const fmt = n => n.toLocaleString("zh-CN");
   const stamp = m => [Math.floor(m/60), Math.floor(m)%60].map(n=>String(n).padStart(2,"0")).join(":");
@@ -33,10 +40,10 @@ export default function render({parentElement, data}) {
   root.count=times.length;
   // A small window of rows keeps long trading days responsive.
   function showTrades(){
-    const first=Math.max(0,Math.floor(list.scrollTop/29)-5);
+    const first=Math.max(0,Math.floor(list.scrollTop/rowHeight)-5);
     const last=Math.min(first+28,times.length);
     const rows=[];
-    const spacer=n=>'<tr class="spacer"><td colspan="4" style="height:'+n*29+'px"></td></tr>';
+    const spacer=n=>'<tr class="spacer"><td colspan="4" style="height:'+n*rowHeight+'px"></td></tr>';
     if(first)rows.push(spacer(first));
     for(let i=first;i<last;i++){
       const j=times.length-1-i, price=prices[j], side=sides[j];
@@ -67,7 +74,8 @@ export default function render({parentElement, data}) {
     bar[5]=i;
   }
   const maxVol=Math.max(1,...bars.map(r=>r[1]));
-  const red="#d72c38", green="#00835b", gray="#8898ac", blue="#1971c2";
+  const red=data.dark?"#ff7783":"#d72c38", green=data.dark?"#46d5a3":"#00835b";
+  const gray=data.dark?"#a5b6cc":"#8898ac", blue=data.dark?"#88baff":"#1971c2";
   list.onscroll=showTrades;
   showTrades();
   function draw(){
@@ -83,10 +91,10 @@ export default function render({parentElement, data}) {
     const unit=(right-left)/(end-start+1);
     const x=m=>left+(trading(m)-start+.5)*unit;
     const y=p=>top+(1-(p/close-1)/limit)*(mid-top)/2;
-    function text(s,a,b,color="#64748b",align="left",font="12px system-ui"){
+    function text(s,a,b,color=data.dark?gray:"#64748b",align="left",font="12px system-ui"){
       c.font=font;c.fillStyle=color;c.textAlign=align;c.fillText(s,a,b);
     }
-    function line(a,b,d,e,color="#e3e9f0"){
+    function line(a,b,d,e,color=data.dark?"#304259":"#e3e9f0"){
       c.beginPath();c.moveTo(a,b);c.lineTo(d,e);c.strokeStyle=color;c.stroke();
     }
     const last=prices[prices.length-1],pct=(last/close-1)*100;
@@ -108,6 +116,34 @@ export default function render({parentElement, data}) {
     for(let i=firstTick;i<times.length;i++) c.lineTo(x(times[i]/step),y(prices[i]));
     c.strokeStyle=blue;c.lineWidth=1.5;c.stroke();c.lineWidth=1;
     c.fillStyle=blue;c.beginPath();c.arc(x(lastTime/step),y(last),3,0,Math.PI*2);c.fill();
+    let lastLabel = -Infinity;
+    for (const [i,label] of data.boards || []) {
+      if (i < firstTick || i >= times.length) continue;
+      const sx=x(times[i]/step), sy=y(prices[i]);
+      const ink=label==="炸板"?(data.dark?"#ffbd67":"#b56309"):label==="回封"?(data.dark?"#c8a7ff":"#7651bb"):red;
+      c.fillStyle=ink;c.beginPath();c.arc(sx,sy,3.5,0,Math.PI*2);c.fill();
+      if (sx-lastLabel>31) {
+        text(label,sx,sy<top+18?sy+18:sy-8,ink,"center","bold 12px system-ui");
+        lastLabel=sx;
+      }
+    }
+    for (const f of data.fills || []) {
+      if (detail && f.at < start) continue;
+      const buy=f.side==="买入", px=x(f.at/step), py=y(f.price/100);
+      c.fillStyle=buy?red:green;
+      c.beginPath(); c.arc(px,py,8,0,Math.PI*2); c.fill();
+      text(buy?"B":"S",px,py+4,"white","center","bold 11px system-ui");
+    }
+    const timeAt = px => {
+      const t=start+(px-left)/unit-.5;
+      const seconds=detail?Math.round(t):Math.round(t*60);
+      return Math.max(times[0], Math.min(detail?lastTime:54000,
+        !detail && seconds>=41460 ? seconds+5340 : seconds));
+    };
+    canvas.onclick=data.seek ? e=>{
+      if(e.offsetX>=left && e.offsetX<=right && e.offsetY>=top && e.offsetY<=bottom)
+        data.seek(timeAt(e.offsetX));
+    } : null;
     const barWidth=Math.max(1,unit*.82);
     for(const [m,total,b,s,u] of bars){
       let base=bottom;
@@ -117,10 +153,30 @@ export default function render({parentElement, data}) {
       }
     }
     text(detail?"每秒成交量 · 手":"分钟成交量 · 手",left,mid+18);
-    let selected=bars[bars.length-1];
+    const selected=bars[bars.length-1];
     if(root.cursor!=null){
-      selected=bars.reduce((a,b)=>Math.abs(x(b[0])-root.cursor)<Math.abs(x(a[0])-root.cursor)?b:a);
-      const sx=x(selected[0]);line(sx,top,sx,bottom,gray);
+      const t=timeAt(root.cursor), sx=x(t/step);
+      line(sx,top,sx,bottom,gray);
+      if(t>lastTime && data.seek) {
+        text("点击跳转至 "+clock(t),3,36,blue);
+        return;
+      }
+      let lo=0,hi=times.length;
+      while(lo<hi){
+        const mid=(lo+hi)>>1;
+        if(times[mid]<=t)lo=mid+1;else hi=mid;
+      }
+      const i=lo-1, from=Math.floor(t/step)*step;
+      let lots=0,buy=0,sell=0;
+      for(let j=i;j>=0 && times[j]>=from;j--){
+        lots+=volumes[j];
+        if(sides[j]===0)buy+=volumes[j];
+        if(sides[j]===1)sell+=volumes[j];
+      }
+      const sy=y(prices[i]);
+      c.setLineDash([4,3]);line(left,sy,right,sy,gray);c.setLineDash([]);
+      text(clock(t)+"  ¥"+prices[i].toFixed(2)+"   "+fmt(lots)+" 手   B "+fmt(buy)+"   S "+fmt(sell),3,36,blue);
+      return;
     }
     const [m,v,b,s,u,idx]=selected;
     text((detail?clock(m):stamp(m))+"  末价 ¥"+prices[idx].toFixed(2)+"  "+fmt(v)+" 手   B "+fmt(b)+"   S "+fmt(s)+(u?"   未分类 "+fmt(u):""),3,36);

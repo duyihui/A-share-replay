@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { watch, ref, computed, onMounted, onUnmounted } from "vue";
 import { api, useReplay } from "./replay";
+import StorageCalendar from "./StorageCalendar.vue";
+const revision = ref(0);
 const r = useReplay(),
   mode = ref("单日"),
   day = ref(r.dates.today),
@@ -14,11 +16,22 @@ const job = ref<{
   total: number;
   progress: number;
   results: string[][];
+  paused?: boolean;
+  cancelling?: boolean;
+  phase?: string;
+  done?: number;
+  size?: number;
+  rate?: number;
+  eta?: number;
+  failed?: number;
+  failures?: string[][];
+  servers?: {host:string; port:number; ms:number|null}[];
 }>({ busy: false, total: 0, current: "", progress: 0, results: [] });
 const report = ref<{
   total: number;
   present: number;
   missing: string[];
+  abnormal: string[];
   invalid: number | null;
   issues: Record<string, string[]>;
 }>();
@@ -30,6 +43,7 @@ async function check() {
   const target = day.value;
   try {
     const result = await api("quality/" + target);
+    revision.value++;
     if (day.value === target) report.value = result;
   } catch (e) {
     error.value = String(e);
@@ -63,12 +77,31 @@ const exists = (d: string) => r.dates.merged.includes(d);
 const plan = computed(() =>
   weekdays.value.filter((d) => !skip.value || !exists(d)),
 );
-let timer: number;
+let timer: number, version = 0;
+const controlling = ref(false);
+async function control(action: "pause" | "resume" | "cancel") {
+  if (action === "cancel" && !confirm("取消剩余下载？已提交的行情和已下载的分股文件会保留。")) return;
+  controlling.value = true;
+  error.value = "";
+  version++;
+  try {
+    await api("download/" + action, {method:"POST"});
+  } catch (e) { error.value = String(e); }
+  finally { controlling.value = false; await poll(); }
+}
+function duration(sec: number) {
+  return sec < 60 ? sec + " 秒" : Math.floor(sec/60) + " 分 " + sec%60 + " 秒";
+}
 async function poll() {
+  if (controlling.value) return;
+  const request = ++version;
   try {
     const old = job.value.busy;
-    job.value = await api("download");
+    const state = await api("download");
+    if (request !== version) return;
+    job.value = state;
     if (old && !job.value.busy) {
+      revision.value++;
       await r.refreshDates();
       if (report.value) await check();
     }
@@ -81,22 +114,29 @@ onMounted(() => {
   timer = window.setInterval(poll, 1500);
 });
 onUnmounted(() => clearInterval(timer));
-async function submit(repair = false) {
+async function submit(repair = false, abnormal = false) {
+  if (abnormal && !confirm("仅重抓 " + day.value + " 的 " + report.value?.abnormal.length +
+    " 只异常股票。通过校验的记录会替换对应股票全天行情，失败的保留原记录。继续吗？")) return;
+  version++;
+  controlling.value = true;
   error.value = "";
   job.value.busy = true;
   try {
-    job.value = await api("download", {
+    await api("download", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         days: repair ? [day.value] : plan.value,
         repair,
+        abnormal,
         workers: workers.value,
         skip: skip.value,
       }),
     });
   } catch (e) {
     error.value = String(e);
+  } finally {
+    controlling.value = false;
     await poll();
   }
 }
@@ -163,10 +203,35 @@ async function submit(repair = false) {
       </div>
     </fieldset>
     <p class="up" v-if="error">{{ error }}</p>
-    <p v-if="job.busy">
-      已处理 {{ job.results.length }} / {{ job.total }} 天　{{ job.current }}
+    <div class="task" v-if="job.busy">
+      <div class="row wrap">
+        <b>{{ job.current }} {{ job.cancelling ? '正在取消' : job.paused ? '已暂停' : job.phase }}</b>
+        <span>已处理 {{ job.results.length }} / {{ job.total }} 天</span>
+        <button class="right" :disabled="controlling || job.cancelling" @click="control(job.paused?'resume':'pause')">
+          {{ job.paused ? '继续下载' : '暂停下载' }}
+        </button>
+        <button :disabled="controlling || job.cancelling" @click="control('cancel')">取消任务</button>
+      </div>
       <progress :value="job.progress" max="1"></progress>
-    </p>
+      <div v-if="job.size" class="row wrap">
+        <b>{{ (job.progress*100).toFixed(1) }}%</b>
+        {{ job.done }} / {{ job.size }} 只 · 失败 {{ job.failed }} 只
+        <span v-if="!job.paused && !job.cancelling && job.phase!=='合并行情'">
+          {{ job.rate }} 只/秒 · 本轮剩余 {{ job.eta == null ? '估算中' : duration(job.eta) }}
+        </span>
+      </div>
+      <small>暂停和取消在当前网络请求或写入结束后生效。速度按本轮处理股票数计算，含本地跳过项。</small>
+    </div>
+    <div class="row wrap" v-if="job.servers?.length">
+      <small>最近一次测速</small>
+      <span v-for="server in job.servers" :key="server.host">
+        {{ server.host }} · {{ server.ms == null ? "无响应" : server.ms+" ms" }}
+      </span>
+    </div>
+    <details v-if="job.failures?.length">
+      <summary>最近一日未获取 {{ job.failed }} 只 · 查看前 50 条原因</summary>
+      <p v-for="[code,reason] in job.failures" :key="code">{{ code }}　{{ reason }}</p>
+    </details>
     <template v-if="job.results.length"
       ><h3>最近下载结果</h3>
       <table>
@@ -177,6 +242,8 @@ async function submit(repair = false) {
         </tbody>
       </table></template
     >
+    <StorageCalendar :day="day" :today="r.dates.today" :busy="job.busy" :revision="revision"
+      :current="job.current" @pick="mode='单日'; day=$event" />
     <template v-if="mode === '单日' && r.dates.days.includes(day)">
       <h3>行情完整性 · {{ day }}</h3>
       <div class="row wrap">
@@ -196,13 +263,16 @@ async function submit(repair = false) {
           >
             补下载 {{ report.missing.length }} 只
           </button>
+          <button v-if="report.abnormal?.length" :disabled="job.busy" @click="submit(true,true)">
+            重抓异常 {{ report.abnormal.length }} 只
+          </button>
         </template>
       </div>
       <small
         >按当前股票名单比对合并文件，无合并文件时按分股文件名比对。停牌、未上市也可能无数据。</small
       >
       <template v-if="report?.issues">
-        <small>时段缺失和相邻相同成交仅供核查，未自动删改记录。</small>
+        <small>异常重抓仅处理成交价、昨收价和时间异常。时段缺失及疑似重复仅供核查。</small>
         <details v-for="(codes, label) in report.issues">
           <summary>{{ label }} · {{ codes.length }} 只</summary>
           {{ codes.join(" · ") || "未发现" }}
@@ -244,3 +314,8 @@ async function submit(repair = false) {
     </div>
   </section>
 </template>
+<style scoped>
+.task { background:#f3f7fc; border-radius:10px; padding:14px; margin-bottom:14px; }
+progress { width:100%; margin:10px 0; accent-color:#245896; }
+details { margin-top:10px; }
+</style>

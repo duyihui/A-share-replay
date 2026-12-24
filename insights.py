@@ -1,5 +1,6 @@
 """Replay analytics. Only publish events through the acknowledged playback second."""
 from bisect import bisect_right
+from collections import defaultdict
 from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -15,6 +16,19 @@ def bounds(code, name, close):
              30 if code.startswith(("8","4","92")) else 5 if "ST" in name else 10)
     cents = round(float(close) * 100)
     return (cents*(100+ratio)+50)//100, (cents*(100-ratio)+50)//100
+
+
+def board_events(code, name, close, prices):
+    """Trade indices, not seconds: a break and reseal can share a timestamp."""
+    if not np.isfinite(close) or close <= 0:
+        return []
+    upper, _ = bounds(code, name, close)
+    cents = np.rint(np.asarray(prices, dtype=float) * 100)
+    events = []
+    for i in np.flatnonzero(np.diff(cents == upper, prepend=False)):
+        label = ("回封" if events else "涨停") if cents[i] == upper else "炸板"
+        events.append([int(i), label])
+    return events
 
 
 def cutoff(now, minutes):
@@ -37,7 +51,7 @@ def index_events(e, q):
         def add(i, kind, detail):
             t = int(sec[i])
             rows.append((t, [f"{t//3600:02}:{t//60%60:02}:{t%60:02}",code,kind,detail]))
-        for mask, hit, leave in [(p >= up,"封涨停","炸涨停"),(p <= down,"封跌停","开跌停")]:
+        for mask, hit, leave in [(p == up,"封涨停","炸涨停"),(p == down,"封跌停","开跌停")]:
             for i in np.flatnonzero(np.diff(mask, prepend=False)):
                 add(i, hit if mask[i] else leave, f"¥{p[i]/100:.2f} · {(p[i]/close-100):+.2f}%")
         if q.rise is None and q.fall is None:
@@ -87,7 +101,7 @@ def closing_limits(file):
     columns = ["stock_code","stock_name","price","pre_close","datetime"]
     if not set(columns).issubset(pq.ParquetFile(path).schema_arrow.names):
         return None
-    cache=Path(path).parent/".cache"/f"daily-{file[1]}-{file[2]}.parquet"
+    cache=Path(path).parent/".cache"/f"daily-eq-{file[1]}-{file[2]}.parquet"
     if cache.exists():
         try:
             df=pd.read_parquet(cache)
@@ -100,7 +114,7 @@ def closing_limits(file):
         df = batch.to_pandas()
         for c,n,p,b,t in df.drop_duplicates("stock_code",keep="last").itertuples(index=False,name=None):
             if pd.notna(t) and (t.hour,t.minute) >= (14,55) and np.isfinite(p) and np.isfinite(b) and b > 0:
-                last[c] = round(p*100) >= bounds(c,str(n),b)[0]
+                last[c] = round(p*100) == bounds(c,str(n),b)[0]
                 daily[c]=(str(n),float(p),float(b),t,last[c])
     if daily:
         try:
@@ -124,48 +138,104 @@ def prior_limits(e,day):
     if getattr(e,"_daily_key",None)!=key:
         days={}
         for d,rows in daily.ladder_days(day):
-            days[d]={c:round(close*100)>=bounds(c,e.get_stock_name(c) or "",base)[0]
+            days[d]={c:round(close*100)==bounds(c,e.get_stock_name(c) or "",base)[0]
                      for c,close,base in rows if base and base>0}
         e._daily_limits=days
         e._daily_key=key
     return e._daily_limits
 
 
-def mood(e,q):
-    times, rows = index_events(e,q)
-    hit, sealed = set(), set()
-    for _,code,kind,_ in rows[:bisect_right(times,q.second)]:
-        if kind == "封涨停":
-            hit.add(code)
-            sealed.add(code)
-        elif kind == "炸涨停":
-            sealed.discard(code)
-    active = sealed.copy()
-    counts = dict.fromkeys(active,1)
-    day = q.day
-    history=prior_limits(e,day) if active and hasattr(e,'stock_name_map') else {}
-    depth = 0
-    while active and depth < 15:
+def previous_boards(e, day):
+    """Consecutive prior sessions only. Missing symbols stop their own streak."""
+    import daily
+    history = prior_limits(e, day) if hasattr(e, "stock_name_map") else {}
+    sessions = []
+    while len(sessions) < 15:
         day -= timedelta(days=1)
         if day.weekday() >= 5:
             continue
-        path = Path("data") / day.strftime("%Y%m%d") / "tick_data.parquet"
-        previous=history.get(str(day))
-        if previous is None and not path.is_file():
-            break
-        try:
-            if previous is None:
+        previous = history.get(str(day))
+        if not previous:
+            path = daily.root / day.strftime("%Y%m%d") / "tick_data.parquet"
+            if not path.is_file():
+                break
+            try:
                 previous = closing_limits(stamp(path))
-        except (OSError,ValueError,TypeError):
-            break
+            except (OSError, ValueError, TypeError):
+                break
         if not previous:
             break
-        depth += 1
-        active = {c for c in active if previous.get(c)}
-        for c in active:
-            counts[c] += 1
-    return dict(hit=len(hit),sealed=len(sealed),broken=sorted(hit-sealed),depth=depth,
-                ladder=sorted(counts.items(),key=lambda x:(-x[1],x[0])))
+        sessions.append((str(day), previous))
+        if len(sessions) == 1:
+            active = {c for c, sealed in previous.items() if sealed}
+        else:
+            active = {c for c in active if previous.get(c)}
+        if not active:
+            break
+    streaks = {}
+    if sessions:
+        for code, sealed in sessions[0][1].items():
+            if not sealed:
+                continue
+            n = 1
+            while n < len(sessions) and sessions[n][1].get(code):
+                n += 1
+            streaks[code] = (n, n == len(sessions) or code not in sessions[n][1])
+    return sessions, streaks
+
+
+def mood(e, q, snap=None, mapping=None):
+    # The same event stream drives the monitor, pools and minute-end curve.
+    if not hasattr(e, "_board_stream"):
+        times, rows = index_events(e, q)
+        e._board_stream = [(t, row[1], row[2]) for t, row in zip(times, rows)
+                           if row[2] in ("封涨停", "炸涨停", "封跌停", "开跌停")]
+    events = e._board_stream
+    pool, sealed, down = {}, set(), set()
+    curve = []
+    cursor = 0
+    minutes = [t for t in range(33900, min(q.second, 54000), 60) if t <= 41400 or t >= 46800]
+    for until in [*minutes, q.second]:
+        while cursor < len(events) and events[cursor][0] <= until:
+            t, code, kind = events[cursor]
+            cursor += 1
+            if kind == "封涨停":
+                row = pool.setdefault(code, dict(code=code, first=t, breaks=0))
+                row["last"] = t
+                sealed.add(code)
+            elif kind == "炸涨停" and code in pool:
+                pool[code]["breaks"] += 1
+                sealed.discard(code)
+            elif kind == "封跌停":
+                down.add(code)
+            elif kind == "开跌停":
+                down.discard(code)
+        curve.append([until, len(sealed), len(pool)-len(sealed), len(down)])
+
+    sessions, streaks = previous_boards(e, q.day)
+    prior = sessions[0][1] if sessions else {}
+    stocks = snap["stocks"] if snap else {}
+    def change(code):
+        return stocks.get(code, {}).get("pct_change")
+
+    previous = [dict(code=c, level=n, partial=partial, pct=change(c), promoted=c in sealed)
+                for c, (n, partial) in sorted(streaks.items())]
+    sectors = defaultdict(list)
+    for code, row in pool.items():
+        n, partial = streaks.get(code, (0, code not in prior))
+        row.update(sealed=code in sealed, level=n+1, partial=partial, pct=change(code))
+        if code in sealed and mapping:
+            for sector in dict.fromkeys(mapping.get(code, ())):
+                sectors[sector].append(code)
+    # First touch among stocks still sealed, with code as deterministic tie-breaker.
+    groups = [dict(name=name, count=len(codes), leader=min(codes, key=lambda c: (pool[c]["first"], c)))
+              for name, codes in sectors.items()]
+    groups.sort(key=lambda x: (-x["count"], x["name"]))
+    return dict(hit=len(pool), sealed=len(sealed), broken=sorted(pool.keys()-sealed),
+                depth=len(sessions), priorDay=sessions[0][0] if sessions else None,
+                coverage=len(prior), previous=previous, curve=curve, groups=groups[:q.count],
+                pool=sorted(pool.values(), key=lambda x: (x["first"], x["code"])),
+                ladder=sorted([(c, pool[c]["level"]) for c in sealed], key=lambda x: (-x[1], x[0])))
 
 
 def changes(e,q,snap):
@@ -200,6 +270,8 @@ def audit(path,day):
         raise ValueError("缺少行情字段 "+",".join(sorted(required-names)))
     columns=list(required|({"pre_close","vol","buyorsell"}&names))
     groups={k:set() for k in ("昨收无效","成交价无效","时间异常","疑似重复","无上午成交","无下午成交")}
+    groups["昨收不一致"] = set()
+    closes = {}
     codes, morning, afternoon = set(),set(),set()
     tail=None
     for batch in reader.iter_batches(columns=columns,batch_size=524288):
@@ -214,6 +286,11 @@ def audit(path,day):
         for col,label in (("price","成交价无效"),("pre_close","昨收无效")):
             if col in df:
                 flag(label,~np.isfinite(df[col])|(df[col]<=0))
+        if "pre_close" in df:
+            ranges = df.groupby("stock_code", observed=True).pre_close.agg(["min", "max"])
+            for symbol, low, high in ranges.itertuples(name=None):
+                if low != high or closes.setdefault(symbol, low) != low:
+                    groups["昨收不一致"].add(symbol)
         dt=df.datetime
         flag("时间异常",dt.isna()|(dt.dt.normalize()!=pd.Timestamp(day))|((code==code.shift())&(dt<dt.shift())))
         same=code==code.shift()

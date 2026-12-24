@@ -1,5 +1,7 @@
 import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
+import { desk, watching } from "./desk";
+import { training, ledger, valueAccount } from "./training";
 
 export const clock = (n: number) =>
   new Date(n * 1000).toISOString().slice(11, 19);
@@ -27,25 +29,37 @@ export interface Sector {
   stock_count: number;
   total_volume: number;
 }
-interface Frame {
-  second: number;
-  mood?: {
+export interface Mood {
     hit: number;
     sealed: number;
     broken: string[];
     depth: number;
     ladder: [string, number][];
-  };
+    priorDay: string | null;
+    coverage: number;
+    curve: [number, number, number, number][];
+    pool: { code: string; first: number; last: number; breaks: number; sealed: boolean; level: number; partial: boolean; pct: number | null }[];
+    previous: { code: string; level: number; partial: boolean; pct: number | null; promoted: boolean }[];
+    groups: { name: string; count: number; leader: string }[];
+}
+interface Frame {
+  watchlist: Record<string,[number,number]>;
+  quotes?: Record<string,[number,number]>;
+  second: number;
+  mood?: Mood;
   momentum: { name: string; speed: number; count: number; rising: number }[];
   speed_percent: boolean;
   stats: Record<string, number>;
   leaders: Quote[];
+  sector: string;
+  ranking: [string, boolean, number, number, boolean];
   members: Quote[];
   events: string[][];
   sectors: Record<Kind, Sector[]>;
   rapid: Record<Kind, [string, string[]][]>;
 }
 export interface Tape {
+  boards: [number, "涨停" | "炸板" | "回封"][];
   times: number[];
   prices: number[];
   sides: number[];
@@ -76,6 +90,11 @@ const palette = [
   "#607b10",
   "#147eaf",
 ];
+const nightPalette = ["#78b6ff","#ffb26c","#53daba","#d4a1ff","#ff809e","#cbe56b","#58d2ff"];
+export function chartInk(stroke: string) {
+  if (!desk.dark) return stroke;
+  return nightPalette[palette.indexOf(stroke)] ?? stroke.replace("42%)", "70%)");
+}
 export async function api(path: string, init?: RequestInit) {
   const res = await fetch("/api/" + path, init);
   if (!res.ok) throw Error((await res.json()).detail || res.statusText);
@@ -111,7 +130,8 @@ export const useReplay = defineStore("replay", () => {
   const section = ref("板块排行"),
     ticks = ref(false);
   const settings = reactive({
-    mode: "gain",
+    stockOrder: { key: "pct_change" as "stock_name" | "price" | "pct_change" | "speed" | "volume", ascending: false },
+    sectorOrder: { key: "avg_pct_change" as keyof Sector, ascending: false },
     speed_percent: false,
     source: "iwencai",
     kind: "industry" as Kind,
@@ -150,11 +170,32 @@ export const useReplay = defineStore("replay", () => {
     stopped.value = "";
     log.value = [];
   }
+  const synced = ref(false);
+  const book = computed(() => ledger(day.value, now.value));
+  const account = computed(() => valueAccount(book.value,frame.value?.quotes));
+  // Include symbols traded later in an existing session so seeking straight to
+  // the close can settle from one snapshot. Quotes still use the replay time.
+  const portfolio = computed(() => {
+    if (!training.enabled) return "";
+    const codes = new Set(ledger(day.value,0).positions.map(p=>p.code));
+    for (const f of training.fills) if (f.day===day.value) codes.add(f.code);
+    return [...codes].join(",");
+  });
   function invalidate() {
+    synced.value = false;
     version++;
     dirty = true;
   }
+  const preview = ref<number>();
+  function scrub(t: number) {
+    if (preview.value === undefined) {
+      playing.value = automatic = false;
+      invalidate();
+    }
+    preview.value = t;
+  }
   function seek(t: number) {
+    preview.value = undefined;
     automatic = false;
     stopped.value = "";
     playing.value = false;
@@ -162,11 +203,21 @@ export const useReplay = defineStore("replay", () => {
     target = Math.max(minimum.value, Math.min(t, seconds(end.value)));
     invalidate();
   }
+  function step(delta: number) {
+    const at = playing.value ? now.value : target;
+    let next = at + delta;
+    if (delta > 0 && at < 46800 && next > 41400)
+      next += 46800 - Math.max(at, 41400);
+    if (delta < 0 && at > 41400 && next < 46800)
+      next -= Math.min(at, 46800) - 41400;
+    seek(next);
+  }
   function play(from?: number) {
     if (playing.value && from === undefined) {
       seek(now.value);
       return;
     }
+    if (preview.value !== undefined) seek(preview.value);
     if (from !== undefined) {
       full.value = false;
       ticks.value = false;
@@ -188,7 +239,7 @@ export const useReplay = defineStore("replay", () => {
   watch([start, end], () => {
     if (seconds(start.value) < seconds(end.value)) seek(seconds(start.value));
   });
-  watch([settings, section], () => {
+  watch([settings, section, watching, portfolio], () => {
     invalidate();
   });
   function connect() {
@@ -200,6 +251,7 @@ export const useReplay = defineStore("replay", () => {
       if (error.value.startsWith("连接")) error.value = "";
     };
     ws.onclose = () => {
+      synced.value = false;
       playing.value = automatic = false;
       target = frame.value ? now.value : target;
       pending = false;
@@ -208,9 +260,13 @@ export const useReplay = defineStore("replay", () => {
     };
     ws.onmessage = (ev) => {
       pending = false;
-      if (sentVersion !== version) return;
+      if (sentVersion !== version) {
+        update();
+        return;
+      }
       const data = JSON.parse(ev.data);
       if (data.error) {
+        synced.value = false;
         error.value = "行情更新失败 " + data.error;
         playing.value = false;
         return;
@@ -221,6 +277,8 @@ export const useReplay = defineStore("replay", () => {
         log.value = log.value.filter((row) => seconds(row[0]) <= confirmed);
       now.value = confirmed;
       frame.value = data;
+      synced.value = true;
+      const advance = playing.value && confirmed === 54000 && data.stop == null && training.enabled && training.auto;
       acknowledged = confirmed;
       if (confirmed >= seconds(end.value)) playing.value = automatic = false;
       if (!playing.value) target = confirmed;
@@ -239,9 +297,11 @@ export const useReplay = defineStore("replay", () => {
       }
       if (data.events.length)
         log.value = data.events.reverse().concat(log.value);
+      if (advance && nextDay.value) void advanceDay(true);
     };
   }
   function update() {
+    if (preview.value !== undefined) return;
     const time = performance.now();
     if (playing.value) {
       let next = base + Math.floor(((time - anchor) * speed.value) / 1000);
@@ -251,13 +311,20 @@ export const useReplay = defineStore("replay", () => {
     if (!stocks.value.length || pending || socket?.readyState !== 1) return;
     if (
       !dirty &&
-      (sentTime === target || (playing.value && time - lastSend < 160))
+      (sentTime === target || (playing.value && time - lastSend < 100))
     )
       return;
-    const s = settings;
+    const { stockOrder, sectorOrder, ...s } = settings;
+    const sectorTable = section.value === "板块排行";
     socket.send(
       JSON.stringify({
         ...s,
+        watch: watching.value,
+        portfolio: portfolio.value ? portfolio.value.split(",") : [],
+        stock_sort: stockOrder.key,
+        stock_asc: stockOrder.ascending,
+        sector_sort: sectorTable ? sectorOrder.key : "avg_pct_change",
+        sector_asc: sectorTable && sectorOrder.ascending,
         day: day.value,
         second: target,
         after:
@@ -283,8 +350,43 @@ export const useReplay = defineStore("replay", () => {
     lastSend = time;
     sentVersion = version;
   }
-  let dayRequest = 0;
-  async function chooseDay(value: string) {
+  let dayRequest = 0, lastSave = -Infinity;
+  const restoreDaily = ref(true), restored = ref<number>();
+  function savePosition() {
+    if (!frame.value) return;
+    try {
+      localStorage.setItem("replay.position." + day.value, String(now.value));
+      localStorage.setItem("replay.position", JSON.stringify({ day: day.value, at: now.value }));
+      lastSave = performance.now();
+    } catch {}
+  }
+  function readPosition(date: string) {
+    try {
+      const value = localStorage.getItem("replay.position." + date);
+      const at = value === null ? (saved.value?.day === date ? saved.value.at : undefined) : Number(value);
+      if (at != null && Number.isInteger(at) && at >= minimum.value && at <= seconds(end.value)) return at;
+    } catch {}
+  }
+  const nextDay = computed(() => dates.value.days.filter(d=>d>day.value).sort()[0]);
+  async function advanceDay(resume=false) {
+    const date = nextDay.value, symbol = code.value;
+    if (!date || loading.value) return;
+    await chooseDay(date,true);
+    if (day.value !== date || !stocks.value.length) return;
+    if (symbol && names.value[symbol]) void select(symbol);
+    if (resume && training.enabled && training.auto) play(seconds(start.value));
+  }
+  function settle() {
+    if (training.enabled && synced.value && now.value === 54000 && training.fills[0]?.day <= day.value &&
+        book.value.positions.every(p=>!names.value[p.code] || frame.value?.quotes?.[p.code]))
+      training.scores[day.value] = {...account.value.score};
+  }
+  watch(account,settle,{flush:"post"});
+  async function chooseDay(value: string, fresh=false) {
+    settle();
+    savePosition();
+    restored.value = undefined;
+    preview.value = undefined;
     const request = ++dayRequest;
     playing.value = false;
     loading.value = true;
@@ -292,6 +394,7 @@ export const useReplay = defineStore("replay", () => {
     tapes.clear();
     automatic = false;
     day.value = value;
+    if (training.enabled && training.blind) now.value = 0;
     acknowledged = undefined;
     clearEvents();
     invalidate();
@@ -308,7 +411,9 @@ export const useReplay = defineStore("replay", () => {
       if (request !== dayRequest) return;
       stocks.value = data.stocks;
       minimum.value = Math.min(seconds(data.start), 34200);
-      seek(seconds(start.value));
+      const at = !fresh && restoreDaily.value ? readPosition(value) : undefined;
+      seek(at ?? seconds(start.value));
+      if (at !== seconds(start.value)) restored.value = at;
     } catch (e) {
       if (request === dayRequest) error.value = String(e);
     } finally {
@@ -333,11 +438,11 @@ export const useReplay = defineStore("replay", () => {
         )
       : (frame.value?.leaders ?? []),
   );
-  function fillGrid() {
+  function fillGrid(ranked: Quote[] = candidates.value) {
     const codes = [
       ...new Set([
         ...pinned.value,
-        ...candidates.value.map((x) => x.stock_code),
+        ...ranked.map((x) => x.stock_code),
       ]),
     ].slice(0, cells.value);
     if (!codes.length) return;
@@ -442,11 +547,13 @@ export const useReplay = defineStore("replay", () => {
   async function refreshDates() {
     dates.value = await api("dates");
     if (!day.value && dates.value.days.length)
-      await chooseDay(dates.value.days[0]);
+      await chooseDay(restoreDaily.value && saved.value && dates.value.days.includes(saved.value.day)
+        ? saved.value.day : dates.value.days[0]);
   }
   const saved = ref<{ day: string; at: number }>();
   function init() {
     try {
+      restoreDaily.value = localStorage.getItem("replay.restoreDaily") !== "false";
       const prefs = JSON.parse(
         localStorage.getItem("replay.preferences") || "{}",
       );
@@ -468,22 +575,22 @@ export const useReplay = defineStore("replay", () => {
         localStorage.setItem("replay.preferences", JSON.stringify(settings));
       } catch {}
     });
-    watch(frame, () => {
-      if (frame.value)
-        try {
-          localStorage.setItem(
-            "replay.position",
-            JSON.stringify({ day: day.value, at: now.value }),
-          );
-        } catch {}
+    watch(restoreDaily, (v) => {
+      try { localStorage.setItem("replay.restoreDaily", String(v)); } catch {}
     });
+    watch(frame, () => {
+      if (!playing.value || performance.now() - lastSave >= 1000) savePosition();
+    });
+    window.addEventListener("pagehide", savePosition);
     connect();
-    setInterval(update, 80);
+    setInterval(update, 40);
     refreshDates().catch((e) => (error.value = String(e)));
   }
   return {
+    synced, book, account, nextDay, advanceDay,
     dates,
-    saved,
+    restoreDaily,
+    restored,
     day,
     stocks,
     names,
@@ -518,6 +625,9 @@ export const useReplay = defineStore("replay", () => {
     ticks,
     settings,
     seek,
+    scrub,
+    preview,
+    step,
     play,
     clearEvents,
     select,

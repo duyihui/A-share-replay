@@ -66,6 +66,7 @@ const { chromium } = require("playwright"),
       await p.getByLabel("复盘时间轴").evaluate((el, t) => {
         el.value = t;
         el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
       }, time);
       await p.waitForFunction(
         (t) =>

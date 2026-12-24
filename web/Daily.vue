@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from "vue";
 import { api, useReplay, tradeCount, clock, fmt } from "./replay";
+import { desk } from "./desk";
 const r = useReplay();
 const props = defineProps<{ code?: string; name?: string; before?: string }>();
 type Bar = [
@@ -28,7 +29,8 @@ const codes = computed(() =>
   props.code ? [props.code] : r.selected.slice(0, 9).map((x) => x.code),
 );
 const periods = [5, 10, 20, 30, 60],
-  colors = ["#166ad0", "#c57b00", "#9051c6", "#008675", "#586a80"];
+  colors = computed(() => desk.dark ? ["#78b6ff","#ffbd67","#d4a1ff","#53daba","#afc0d7"]
+    : ["#166ad0", "#c57b00", "#9051c6", "#008675", "#586a80"]);
 const enabled = ref([5, 10, 20]);
 const revision = ref(0),
   syncing = ref(false),
@@ -398,7 +400,7 @@ function down(e: PointerEvent) {
           <template v-for="(b, i) in p.bars">
             <g
               v-if="b"
-              :style="{ color: b[4] >= b[1] ? '#cc3348' : '#00825d' }"
+              :style="{ color: b[4] >= b[1] ? 'var(--red)' : 'var(--green)' }"
             >
               <line
                 :x1="x(i)"

@@ -29,9 +29,13 @@ const assert = require("node:assert/strict");
       for (const order of ["ascending","descending"]) {
         await header.locator("button").click();
         assert.equal(await header.getAttribute("aria-sort"),order);
-        const values=(await p.locator(table+" tbody td:nth-child("+column+")").allTextContents()).map(parseFloat);
-        assert.ok(values.length>1);
-        assert.deepEqual(values,[...values].sort((a,b)=>order==="ascending"?a-b:b-a));
+        // Sorting now requires a fresh market snapshot from the server.
+        await p.waitForFunction(({table,column,order})=>{
+          const values=Array.from(document.querySelectorAll(table+" tbody td:nth-child("+column+")"),
+            cell=>parseFloat(cell.textContent.replaceAll(",","")));
+          return values.length>1 && values.every((v,i)=>!i ||
+            (order==="ascending"?v>=values[i-1]:v<=values[i-1]));
+        },{table,column,order});
       }
     };
     await checkSort(".ranks",4);
@@ -87,6 +91,7 @@ const assert = require("node:assert/strict");
       p.locator("input[type=range]").evaluate((slider, value) => {
         slider.value = String(value);
         slider.dispatchEvent(new Event("input", { bubbles: true }));
+        slider.dispatchEvent(new Event("change", { bubbles: true }));
       }, value);
     await seek(41399);
     await click("播放");

@@ -16,6 +16,7 @@ const assert = require("node:assert/strict");
     p.locator("input[type=range]").evaluate((el, v) => {
       el.value = v;
       el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
     }, value);
   const choose = async (code) => {
     const input = p.locator("input[type=search]");
