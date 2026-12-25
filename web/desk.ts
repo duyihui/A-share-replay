@@ -7,6 +7,7 @@ export type Column = keyof typeof labels;
 export const fields = Object.keys(labels) as Column[];
 export const defaults = () => ({
   dark: false, compact: false, split: 34, showList: false,
+  showOverview:false, showFlow:false, side:false, hideRanks:false, hideMarket:false, hideStats:false,
   hidden: [] as Column[],
   widths: { stock_name: 106, price: 70, pct_change: 80, speed: 72, volume: 105 },
 });
@@ -28,7 +29,21 @@ export function saveLayout() {
   persist("replay.layout.v1", backup.value);
 }
 export function restore(layout: Layout) {
-  Object.assign(desk, JSON.parse(JSON.stringify(layout)));
+  Object.assign(desk, defaults(), JSON.parse(JSON.stringify(layout)));
+}
+export const spaces = ["综合看盘","板块联动","异动盯盘","专注分时"] as const;
+export const space = ref(Math.max(0, spaces.indexOf(load<typeof spaces[number]>("replay.space","综合看盘"))));
+function preset(i:number):Layout {
+  return {...defaults(), compact:i!==0, side:i===1 || i===2, split:i===1?48:i===2?40:34,
+    hideRanks:i!==0, hideMarket:i===3, hideStats:i>=2};
+}
+export function setSpace(i:number, reset=false){
+  if(!spaces[i]) return;
+  if(!reset) persist("replay.space."+space.value,desk);
+  const layout=reset?preset(i):load("replay.space."+i,preset(i));
+  restore({...layout,dark:desk.dark,showList:desk.showList});
+  space.value=i;
+  persist("replay.space",spaces[i]);
 }
 export const visible = computed(() => fields.filter(k => !desk.hidden.includes(k)));
 watch(desk, () => persist("replay.desk.v1", desk));

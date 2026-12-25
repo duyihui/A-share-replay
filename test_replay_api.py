@@ -135,7 +135,10 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(len(tape["sides"]), len(tape["times"]))
         for second, mode in [(34200, "gain"), (46920, "speed"), (36900, "loss")]:
             q = api.Query(day=day, second=second, mode=mode, rapid=True, watch=[stock, "absent"])
+            q.portfolio=[stock]
             data = api.snapshot(q)
+            if tape.get("close_source")=="行情昨收":
+                self.assertEqual(data["quotes"][stock][1],tape["close"])
             json.dumps(data, allow_nan=False)
             e = api.market(day)
             snapshot = e.get_snapshot_at_time(datetime.combine(day, datetime.min.time()) + api.timedelta(seconds=second))
@@ -151,7 +154,17 @@ class ReplayTests(unittest.TestCase):
             if data["sectors"]["industry"]:
                 g = data["sectors"]["industry"][0]
                 q.sector = g["sector"]
-                self.assertEqual(len(api.snapshot(q)["members"]), g["stock_count"])
+                members = api.snapshot(q)["members"]
+                self.assertEqual(len(members), g["stock_count"])
+                if members:
+                    q.selected_code = members[0]["stock_code"]
+                    q.stock_table = q.sector_table = False
+                    reduced = api.snapshot(q)
+                    self.assertEqual(reduced["leaders"], [])
+                    self.assertEqual(reduced["sectors"], {})
+                    self.assertEqual(reduced["stats"], data["stats"])
+                    self.assertEqual(reduced["members"], members)
+                    self.assertIn(q.sector, reduced["affiliation"]["groups"]["industry"])
 
     def test_download_plan(self):
         days = [date(2024, 1, i) for i in (4, 5, 5, 6, 7)]

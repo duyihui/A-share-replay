@@ -3,7 +3,7 @@ A股历史复盘系统 - 核心引擎
 功能: 秒级分时数据回放、实时排行榜计算展示
 """
 
-from insights import bounds, cutoff as window_start
+from insights import trusted_close, bounds, cutoff as window_start
 import pandas as pd
 import numpy as np
 from pathlib import Path
@@ -49,7 +49,8 @@ class ReplayEngine:
         
         # Bound memory when jumping across the day (each frame contains thousands of rows).
         self.snapshot_cache = {}  # {time_key: snapshot_data}
-        self.snapshot_cache_size = 24
+        self.snapshot_cache_size = 8
+        self.close_sources = {}
         self.snapshot_cache_order = []  # LRU 顺序记录
         
         # 加载股票信息
@@ -146,7 +147,9 @@ class ReplayEngine:
             return df
         
         # 解析时间字段
-        if 'time' in df.columns and 'date' in df.columns:
+        if 'datetime' in df.columns:
+            df['datetime'] = pd.to_datetime(df['datetime'])
+        elif 'time' in df.columns and 'date' in df.columns:
             # 组合date和time创建完整的datetime
             date_col = df['date'].astype(str)
             time_col = df['time'].astype(str)
@@ -154,7 +157,10 @@ class ReplayEngine:
         elif 'time' in df.columns:
             # 如果只有time,假设是今天
             from datetime import date as dt_date
-            today = dt_date.today().strftime('%Y%m%d')
+            folder = self.data_dir.parent if self.data_dir.name=='tick' else self.data_dir
+            today = folder.name.removeprefix('tick_')
+            if not (len(today)==8 and today.isdigit()):
+                today = dt_date.today().strftime('%Y%m%d')
             df['datetime'] = pd.to_datetime(today + ' ' + df['time'].astype(str))
         else:
             logging.warning("数据中没有时间字段")
@@ -165,7 +171,7 @@ class ReplayEngine:
         
         # --- 分秒平滑处理 (Plan A) ---
         # 如果数据只有分钟精度，将同一分钟内的多笔成交均匀分布在 60 秒内
-        if len(df) > 1:
+        if len(df) > 1 and (df.datetime == df.datetime.dt.floor('min')).all():
             df['_min_group'] = df['datetime'].dt.floor('min')
             df['_cum_count'] = df.groupby('_min_group').cumcount()
             df['_total_in_min'] = df.groupby('_min_group')['datetime'].transform('count')
@@ -245,12 +251,31 @@ class ReplayEngine:
         stock_code = file_path.stem
         try:
             df = pd.read_parquet(file_path)
+            if df.empty or "price" not in df or "vol" not in df:
+                return stock_code,None
+            source = df.get("pre_close")
+            if "stock_code" not in df:
+                df["stock_code"]=stock_code
             df = self._preprocess_tick_data(df)
+            if "datetime" not in df:
+                return stock_code,None
+            df.attrs["reference"] = self.reference(stock_code, source, df.price.iloc[0])
             return (stock_code, df)
         except Exception as e:
             logging.warning(f"加载 {stock_code} 失败: {e}")
             return (stock_code, None)
     
+    def reference(self, code, values, first):
+        """Return price and provenance, rejecting inconsistent embedded references."""
+        if values is not None and len(values):
+            a=np.asarray(values,dtype=float)
+            if np.isfinite(a[0]) and a[0]>0 and np.all(a==a[0]):
+                return float(a[0]),"行情昨收"
+        close=float(self.pre_close_map.get(code) or 0)
+        if np.isfinite(close) and close>0:
+            return close,"独立昨收"
+        return float(first),"首笔估算"
+
     def load_all_stocks_parallel(self, max_workers: int = 8, progress_callback=None, *, retain=True) -> int:
         """
         多线程并行加载所有股票数据
@@ -279,6 +304,12 @@ class ReplayEngine:
             table, spans, names, fast = result
             self.all_data = StockFrames(table, spans)
             self.fast_data_cache = fast.copy()
+            closes=table["pre_close"].to_numpy(zero_copy_only=False)
+            for code,(a,b) in spans.items():
+                times,prices,volumes,_=fast[code]
+                close,source=self.reference(code,closes[a:b],prices[0])
+                self.close_sources[code]=source
+                self.fast_data_cache[code]=(times,prices,volumes,close)
             self.stock_name_map = {**names, **self.stock_name_map}
             if progress_callback:
                 progress_callback(len(spans), len(spans))
@@ -308,6 +339,11 @@ class ReplayEngine:
                 stock_code, df = future.result()
                 
                 if df is not None:
+                    close,source=df.attrs.pop("reference")
+                    self.close_sources[stock_code]=source
+                    df["pre_close"]=close
+                    self.fast_data_cache[stock_code]=(df.datetime.to_numpy(dtype="datetime64[ns]"),
+                        df.price.to_numpy(),df.cum_volume.to_numpy(),close)
                     self.all_data[stock_code] = df
                     loaded_count += 1
                 
@@ -345,6 +381,9 @@ class ReplayEngine:
                 df['datetime'] = pd.to_datetime(df['date'].astype(str) + ' ' + df['time'].astype(str))
             elif 'time' in df.columns:
                 from datetime import date as dt_date
+                folder = self.data_dir.parent if self.data_dir.name=='tick' else self.data_dir
+            today = folder.name.removeprefix('tick_')
+            if not (len(today)==8 and today.isdigit()):
                 today = dt_date.today().strftime('%Y%m%d')
                 df['datetime'] = pd.to_datetime(today + ' ' + df['time'].astype(str))
         
@@ -353,6 +392,7 @@ class ReplayEngine:
             # GroupBy + CumSum 速度非常快
             df['cum_volume'] = df.groupby('stock_code')['vol'].cumsum()
         
+        embedded_close = 'pre_close' in df.columns
         # C. 处理昨收价
         if 'pre_close' in df.columns:
             # 如果下载的数据中已经包含了补丁后的昨收价，直接使用
@@ -417,7 +457,9 @@ class ReplayEngine:
             v_values = stock_df['cum_volume'].values if has_cum_vol else None
             
             # 提取昨收价 (标量)
-            pre_close = float(stock_df['pre_close'].iloc[0]) if 'pre_close' in stock_df.columns else float(p_values[0])
+            pre_close,source=self.reference(stock_code,stock_df['pre_close'] if embedded_close else None,p_values[0])
+            self.close_sources[stock_code]=source
+            stock_df['pre_close']=pre_close
             
             self.fast_data_cache[stock_code] = (t_values, p_values, v_values, pre_close)
             
@@ -469,9 +511,10 @@ class ReplayEngine:
                     continue
                 ns = times.astype('datetime64[ns]', copy=False).view('i8')
                 opening = prices[0]
-                change = (opening - close) / close * 100 if close > 0 else 0.
-                limits = bounds(code, self.get_stock_name(code), close) if np.isfinite(close) and close > 0 else None
-                self._streams.append((code, ns, prices, volumes, close, float(opening), float(change), limits))
+                base = round(float(close)*100) if np.isfinite(close) else 0
+                change = (round(float(opening)*100)-base)*100/base if base>0 else 0.
+                limits = bounds(code, self.get_stock_name(code), close) if base>0 and trusted_close(self,code) else None
+                self._streams.append((code, ns, prices, volumes, base, float(opening), float(change), limits))
         quotes = self._quotes
         
         snapshot = {
@@ -489,7 +532,7 @@ class ReplayEngine:
         
         target_np = np.datetime64(target_time, 'ns').view('i8')
         
-        for stock_code, times, price_vals, vol_vals, pre_close, open_price, open_pct_change, limits in self._streams:
+        for stock_code, times, price_vals, vol_vals, base_cents, open_price, open_pct_change, limits in self._streams:
 
             # Reuse a quote only inside its exact tick interval, even after a seek.
             cached = quotes.get(stock_code)
@@ -511,8 +554,9 @@ class ReplayEngine:
                 cum_volume = vol_vals[idx] if vol_vals is not None else 0
                 
                 # 计算涨跌幅
-                if pre_close > 0:
-                    pct_change = (current_price - pre_close) / pre_close * 100
+                cents = round(float(current_price)*100)
+                if base_cents > 0:
+                    pct_change = (cents-base_cents)*100/base_cents
                 else:
                     pct_change = 0.0
                 
@@ -524,13 +568,12 @@ class ReplayEngine:
                     'open_pct_change': float(open_pct_change),
                 }
                 
-                direction = ('up_count' if pct_change > 0.001 else
-                             'down_count' if pct_change < -0.001 else 'flat_count')
+                direction = ('up_count' if pct_change > 0 else
+                             'down_count' if pct_change < 0 else 'flat_count')
                 snapshot['stats'][direction] += 1
                 limit = None
                 if limits:
                     limit_up, limit_down = limits
-                    cents = round(float(current_price)*100)
                     if cents == limit_up:
                         limit = 'limit_up_count'
                     elif cents == limit_down:
@@ -900,11 +943,15 @@ class ReplayEngine:
     @staticmethod
     @lru_cache(maxsize=4)
     def _sector_maps(source, keys):
-        loader = (ReplayEngine._load_iwencai_mapping if source == 'iwencai'
+        loader = (ReplayEngine._load_iwencai_mapping if source in ('iwencai','checked')
                   else ReplayEngine._load_eastmoney_mapping)
         maps = ({}, {}, {})
         for key, target, label in zip(keys, maps, ('行业', '概念', '地区')):
-            loader(key[0], target, label)
+            if source=="checked" and label=="行业":
+                from industry_audit import audit
+                target.update(audit(key)[0])
+            else:
+                loader(key[0], target, label)
         return maps
 
     @staticmethod

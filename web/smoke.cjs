@@ -14,7 +14,7 @@ const assert = require("node:assert/strict");
   const click = (name) =>
     p.getByRole("button", { name, exact: true }).first().click();
   try {
-    await p.goto("http://127.0.0.1:8510");
+    await p.goto(process.env.REPLAY_URL || "http://127.0.0.1:8511");
     await p.locator('select[aria-label="交易日期"]').selectOption("2026-12-23");
     await p.waitForSelector(".ranks tbody tr");
     console.log("loaded", await p.locator(".metrics").innerText());
@@ -86,7 +86,7 @@ const assert = require("node:assert/strict");
     console.log("preview", await p.locator(".summary").innerText());
     await click("历史复盘");
     await click("重置");
-    assert.equal(await p.locator(".clock").innerText(), "09:30:00");
+    await p.locator(".clock").filter({hasText:"09:30:00"}).waitFor();
     const seek = async (value) =>
       p.locator("input[type=range]").evaluate((slider, value) => {
         slider.value = String(value);
@@ -95,21 +95,35 @@ const assert = require("node:assert/strict");
       }, value);
     await seek(41399);
     await click("播放");
-    await p.waitForTimeout(300);
+    await p.locator(".clock").filter({hasText:/^13:/}).waitFor();
     await click("暂停");
     assert.match(await p.locator(".clock").innerText(), /^13:/);
     await seek(53999);
     await click("播放");
-    await p.waitForTimeout(300);
-    assert.equal(await p.locator(".clock").innerText(), "15:00:00");
+    await p.locator(".clock").filter({hasText:"15:00:00"}).waitFor();
     await seek(36000);
-    assert.equal(await p.locator(".clock").innerText(), "10:00:00");
+    await p.locator(".clock").filter({hasText:"10:00:00"}).waitFor();
     await p.getByText("查看全天").click();
     await p.getByText("查看全天").click();
     await p.waitForTimeout(400);
     assert.ok(
       (await p.locator(".latest").innerText()).slice(0, 8) <= "10:00:00",
     );
+    await click("重置");
+    await p.locator(".clock").filter({hasText:"09:30:00"}).waitFor();
+    await p.getByLabel("倍速",{exact:true}).selectOption("600");
+    await click("播放");
+    await p.locator(".clock").filter({hasText:/^1[01]:/}).waitFor({timeout:25000});
+    await p.locator(".clock").filter({hasText:/^13:/}).waitFor({timeout:30000});
+    await p.locator(".clock").filter({hasText:"15:00:00"}).waitFor({timeout:35000});
+    assert(await p.getByRole("button",{name:"播放",exact:true}).isVisible());
+    const close=await p.locator(".metrics").innerText();
+    assert.match(close,/5,439/);
+    assert.match(close,/4,693/);
+    await click("数据下载");
+    await click("单日");
+    await p.locator('input[type=date]').first().fill("2025-10-08");
+    assert.match(await p.locator(".summary").innerText(),/已知休市日\s*1\s*天/);
     assert.deepEqual(errors, []);
     console.log("PASS");
   } catch (e) {

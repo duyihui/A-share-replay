@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, watch, watchEffect, onBeforeUnmount } from "vue";
-import { useReplay, clock, color, pct, fmt, tradeCount, chartInk } from "./replay";
+import BoardHistory from "./BoardHistory.vue";
+import { kinds, type Kind, useReplay, clock, color, pct, fmt, tradeCount, chartInk } from "./replay";
 import Daily from "./Daily.vue";
-import { training, markers } from "./training";
+import { challenge, training, markers } from "./training";
 const view = ref("分时");
 watch(view, (v) => {
   if (v !== "分时") r.full = false;
@@ -21,6 +22,25 @@ const r = useReplay(),
 watch(() => r.grid, (grid) => {
   if (grid && view.value === "日K") view.value = "分时";
 });
+const affiliations=computed(()=>{
+  const a=r.frame?.affiliation;
+  return a && a.code===r.code && a.source===r.settings.source ? a.groups : undefined;
+});
+function pickSector(event:Event){
+  const el=event.target as HTMLSelectElement;
+  const [kind,...name]=el.value.split("|");
+  if(kind) linkSector(kind as Kind,name.join("|"));
+  el.value="";
+}
+function linkSector(kind:Kind,name:string){
+  desk.hideMarket=false;
+  r.wide=false;
+  r.follow=false;
+  r.section="板块排行";
+  r.settings.kind=kind;
+  if(r.settings.sector!==name) r.linkedSector=name;
+  r.settings.sector=name;
+}
 const matches = computed(() => {
   const q = query.value.trim().toUpperCase();
   return q
@@ -82,7 +102,7 @@ const visible = computed(() => {
   );
   return {
     code: r.code,
-    title:
+    title: challenge.active ? "标的 A" :
       r.code +
       " " +
       r.names[r.code] +
@@ -112,7 +132,10 @@ watchEffect(
       host.value.shadowRoot || host.value.attachShadow({ mode: "open" });
     dispose = render({
       parentElement: shadow,
-      data: { ...visible.value, detail: r.detail, seek: r.seek, dark: desk.dark, compact: desk.compact,
+      data: { ...visible.value, detail: r.detail, seek: (at:number, detail=false) => {
+          r.seek(at);
+          if (detail) { page.value=0; r.ticks=true; }
+        }, dark: desk.dark, compact: desk.compact,
         fills: markers(r.code,r.day,r.now),
         boards: showBoards.value ? visible.value.boards : [] },
     });
@@ -137,10 +160,7 @@ const pages = computed(() =>
 );
 watch(pages, (n) => (page.value = Math.max(0, Math.min(page.value, n - 1))));
 const rows = computed(() =>
-  visible.value?.times
-    .slice()
-    .reverse()
-    .slice(page.value * 100, page.value * 100 + 100)
+  visible.value?.times.slice(page.value * 100, page.value * 100 + 100)
     .map((_, i) => row(visible.value!.times.length - 1 - i - page.value * 100)),
 );
 function csv() {
@@ -167,7 +187,11 @@ function csv() {
 }
 </script>
 <template>
-  <section class="panel stock">
+  <section v-if="challenge.active" class="panel stock">
+    <div v-if="visible" ref="host" style="min-height:438px"></div>
+    <p v-else>等待可见成交…</p>
+  </section>
+  <section v-else class="panel stock">
     <div class="row wrap">
       <h2>个股分时</h2>
       <button
@@ -258,7 +282,7 @@ function csv() {
       </button>
       <label><input type="checkbox" v-model="r.follow" />跟随排名</label>
       <button class="right" @click="r.wide = !r.wide">
-        {{ r.wide ? "显示榜单" : "展开同屏" }}
+        {{ r.wide ? (desk.hideRanks?"恢复布局":"显示榜单") : "展开同屏" }}
       </button>
     </div>
     <div v-if="r.comparing" class="row wrap">
@@ -307,6 +331,13 @@ function csv() {
       <button class="star" :class="{marked:currentGroup.codes.includes(r.code)}"
         :title="'自选分组 · '+currentGroup.name" :aria-pressed="currentGroup.codes.includes(r.code)"
         @click="star(r.code)">{{ currentGroup.codes.includes(r.code) ? '★ 已自选' : '☆ 加自选' }}</button>
+      <select aria-label="关联板块" v-if="affiliations" :value="''"
+        @change="pickSector($event)">
+        <option value="">关联板块</option>
+        <optgroup v-for="(label,k) in kinds" :key="k" :label="label">
+          <option v-for="name in affiliations[k]" :key="name" :value="k+'|'+name">{{ name }}</option>
+        </optgroup>
+      </select>
       <button @click="r.play(34200)">从开盘播放</button
       ><label
         ><input
@@ -327,6 +358,7 @@ function csv() {
         }}
       </button>
     </div>
+    <BoardHistory v-if="r.code && !r.ticks" :key="r.day+r.code"/>
     <div v-if="r.code && !r.ticks" class="row wrap">
       <button
         v-for="v in ['分时', '日K', '上下联动', '左右联动']"
@@ -361,7 +393,7 @@ function csv() {
         </div>
         <template v-else>
           <template v-if="!r.ticks">
-            <small>点击分时图跳转并暂停 · 悬停查看成交</small>
+            <small>点击分时图跳转并暂停 · Shift + 点击查逐笔 · 悬停查看成交</small>
             <div ref="host" style="min-height: 438px"></div>
           </template>
           <template v-else>
@@ -382,8 +414,9 @@ function csv() {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="x in rows">
-                    <td v-for="v in x">{{ v }}</td>
+                  <tr v-for="(x,i) in rows">
+                    <td><button class="link" title="回到该秒分时" @click="r.seek(visible.times[visible.times.length-1-page*100-i]); r.ticks=false; view='分时'">{{ x[0] }}</button></td>
+                    <td v-for="v in x.slice(1)">{{ v }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -396,7 +429,7 @@ function csv() {
                 >{{ visible.price.toFixed(2) }}　{{ pct(visible.change) }}</b
               ></span
             >
-            <span>昨收 {{ visible.close.toFixed(2) }}</span
+            <span :class="{amber:r.tape?.close_source==='首笔估算'}" :title="r.tape?.close_source">{{ r.tape?.close_source==='首笔估算'?'昨收缺失 · 首笔估算':'昨收' }} {{ visible.close.toFixed(2) }}</span
             ><span>最高 {{ visible.high.toFixed(2) }}</span
             ><span>最低 {{ visible.low.toFixed(2) }}</span>
             <span>{{ fmt(visible.lots) }} 手</span

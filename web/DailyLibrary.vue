@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, computed } from "vue";
+import { ref, watch, onMounted, onBeforeUnmount, computed } from "vue";
 import { api, fmt } from "./replay";
 import Daily from "./Daily.vue";
 type Row = [string, string, number, string];
@@ -34,6 +34,47 @@ const mode = ref("increment"),
   codes = ref(""),
   all = ref(false),
   revision = ref(0);
+const local = computed(
+  () => mode.value === "local" || mode.value === "local_gaps",
+);
+const checking = ref(false),
+  onlyProblems = ref(true);
+const audit = ref<{
+  size: number;
+  estimated: boolean;
+  rows: {
+    day: string;
+    total: number;
+    usable: number;
+    local: boolean;
+    status: string;
+  }[];
+}>();
+const issues = computed(
+  () =>
+    audit.value?.rows.filter(
+      (x) => x.status !== "达标" || x.total !== x.usable,
+    ) ?? [],
+);
+const visible = computed(() =>
+  onlyProblems.value ? issues.value : (audit.value?.rows ?? []),
+);
+watch([start, end], () => (audit.value = undefined));
+async function check() {
+  if (checking.value) return;
+  checking.value = true;
+  message.value = "";
+  const range = "start=" + start.value + "&end=" + end.value;
+  try {
+    const result = await api("daily/coverage?" + range);
+    if (range === "start=" + start.value + "&end=" + end.value)
+      audit.value = result;
+  } catch (e) {
+    message.value = String(e);
+  } finally {
+    checking.value = false;
+  }
+}
 let timer: number;
 async function refresh(reset = false) {
   try {
@@ -44,6 +85,7 @@ async function refresh(reset = false) {
       pick.value =
         list.value.find((x) => x[0] === pick.value?.[0]) ?? list.value[0];
       revision.value++;
+      if (audit.value) await check();
     }
   } catch (e) {
     message.value = String(e);
@@ -68,7 +110,7 @@ async function submit() {
         mode: mode.value,
         all_market: all.value,
         codes:
-          all.value || mode.value === "local"
+          all.value || local.value
             ? []
             : codes.value
                 .trim()
@@ -97,6 +139,8 @@ async function submit() {
     <fieldset :disabled="task.busy" class="row wrap">
       <select v-model="mode" aria-label="日线来源">
         <option value="increment">多源 · 增量更新</option>
+        <option value="gaps">多源 · 只补缺口</option>
+        <option value="local_gaps">本地分时 · 只补缺口</option>
         <option value="range">多源 · 按区间补齐</option>
         <option value="local">本地分时合成</option>
       </select>
@@ -105,7 +149,7 @@ async function submit() {
         v-model="end"
         :max="iso(today)"
       />
-      <template v-if="mode !== 'local'"
+      <template v-if="!local"
         ><label><input type="checkbox" v-model="all" />全市场</label>
         <input
           v-if="!all"
@@ -115,21 +159,84 @@ async function submit() {
       /></template>
       <button
         class="primary"
-        :disabled="mode !== 'local' && !all && !codes.trim()"
+        :disabled="!local && !all && !codes.trim()"
         @click="submit"
       >
         {{
-          mode === "local"
-            ? "合成本地日线"
-            : all
-              ? "开始全市场下载"
-              : "下载日线"
+          mode === "local_gaps"
+            ? "本地补缺"
+            : mode === "local"
+              ? "合成本地日线"
+              : all
+                ? "开始全市场下载"
+                : "下载日线"
         }}
+      </button>
+      <button @click="check" :disabled="checking">
+        {{ checking ? "检查中…" : "检查日线覆盖" }}
       </button>
     </fieldset>
     <small
-      >增量模式从每只股票最后一条在线日线之后开始，较早缺口请按区间补齐。本地合成仅使用已合并且含早盘和尾盘成交的文件。</small
+      >增量只更新末尾。只补缺口会保留已有价格，收盘价相符时补空缺昨收。本地合成要求早盘及尾盘有成交。在线补缺按股票请求，停牌或未上市可能无记录。</small
     >
+    <div v-if="audit">
+      <div class="row wrap">
+        <b
+          >覆盖检查 · {{ audit.rows.length }} 个交易日，{{
+            issues.length
+          }}
+          日需核对</b
+        >
+        <label><input type="checkbox" v-model="onlyProblems" />仅看异常</label>
+        <button
+          :disabled="task.busy || !issues.some((x) => x.local)"
+          @click="
+            mode = 'local_gaps';
+            submit();
+          "
+        >
+          用本地区间分时补缺
+        </button>
+      </div>
+      <small
+        >有效日线须有正成交量、收盘价和昨收。按当前名单 {{ audit.size }} 只的
+        80% 估算覆盖门槛，历史上市数量可能不同。{{
+          audit.estimated
+            ? "2024–2026 年以外仅排除周末。"
+            : "已排除周末和已公布休市日。"
+        }}</small
+      >
+      <div
+        class="scroll"
+        style="max-height: 245px; overflow: auto"
+        v-if="visible.length"
+      >
+        <table>
+          <thead>
+            <tr>
+              <th>交易日</th>
+              <th>有效 / 记录数</th>
+              <th>覆盖率</th>
+              <th>情况</th>
+              <th>本地分时</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="x in visible" :key="x.day">
+              <td>{{ x.day }}</td>
+              <td>{{ x.usable }} / {{ x.total }}</td>
+              <td>
+                {{ ((100 * x.usable) / Math.max(1, audit.size)).toFixed(1) }}%
+              </td>
+              <td>
+                {{ x.status }}{{ x.total !== x.usable ? " · 有无效记录" : "" }}
+              </td>
+              <td>{{ x.local ? "可合成" : "无" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
     <p v-if="message" class="up">{{ message }}</p>
     <div v-if="task.message" class="row wrap">
       <b>{{ task.message }}</b>{{ task.done }} / {{ task.total }}　写入

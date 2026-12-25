@@ -30,8 +30,13 @@ const levels = computed(() => {
       total: sample.length, up: sample.filter(x => x.promoted).length };
   });
 });
-const yesterday = computed(() => props.mood.previous.filter(x => !level.value || tier(x) === level.value)
+const byLevel = computed(() => props.mood.previous.filter(x => !level.value || tier(x) === level.value)
   .sort((a,b) => (b.pct ?? -Infinity) - (a.pct ?? -Infinity)));
+const onlyMissed = ref(false);
+const missed = computed(()=>byLevel.value.filter(row=>row.pct!=null && !row.promoted));
+const missedMean = computed(()=>missed.value.reduce((n,row)=>n+row.pct!,0)/missed.value.length);
+const yesterday = computed(()=>onlyMissed.value ? missed.value : byLevel.value);
+const failed = computed(()=>new Set(props.mood.broken));
 const ladder = computed(() => {
   const groups = new Map<string, Mood["pool"]>();
   for (const row of pools.value.涨停池) {
@@ -41,7 +46,7 @@ const ladder = computed(() => {
   }
   return [...groups].sort((a,b) => b[1][0].level-a[1][0].level);
 });
-watch(() => r.day, () => { level.value = undefined; hover.value = undefined; });
+watch(() => r.day, () => { level.value = undefined; onlyMissed.value=false; hover.value = undefined; });
 function openSector(name: string) {
   r.section = "板块排行";
   r.settings.sector = name;
@@ -56,6 +61,20 @@ const x = (t: number) => Math.max(0, Math.min(1000,
   (t - 33900 - Math.min(5340, Math.max(0, t - 41460))) * 1000 / 14760));
 const peak = computed(() => Math.max(5, Math.ceil(Math.max(...props.mood.curve.map(
   p => Math.max(p[1], p[2], p[3]))) / 5) * 5));
+const rateMode = ref(false);
+function rate(p:Mood["curve"][number]) {
+  return p[1]+p[2] ? 100*p[2]/(p[1]+p[2]) : undefined;
+}
+const ratePath = computed(()=>{
+  let draw=false, path="";
+  for(const p of props.mood.curve) {
+    const v=rate(p);
+    if(v===undefined) {draw=false;continue;}
+    path+=(draw?"L":"M")+x(p[0])+" "+(170-v*1.6);
+    draw=true;
+  }
+  return path;
+});
 const y = (n: number) => 170 - n * 160 / peak.value;
 const current = computed(() => props.mood.curve.at(-1)!);
 const point = computed(() => hover.value == null ? current.value :
@@ -85,24 +104,30 @@ function jump(e: MouseEvent) {
       <section>
         <div class="row wrap">
           <h2>情绪走势</h2><b>{{ clock(point[0]) }}</b>
-          <span v-for="line in lines" :key="line.index" :style="{color:line.ink}">
+          <button @click="rateMode=!rateMode">{{ rateMode ? "查看家数" : "查看炸板率" }}</button>
+          <span v-if="rateMode" class="amber">炸板未封 / 触板 {{ point[2] }}/{{ point[1]+point[2] }} · {{ percent(point[2],point[1]+point[2]) }}</span>
+          <template v-else><span v-for="line in lines" :key="line.index" :style="{color:line.ink}">
             {{ line.label }} {{ point[line.index] }}
-          </span>
+          </span></template>
           <small class="right">每分钟采样 · 点击已回放区间跳转</small>
         </div>
         <div class="plot">
-          <small>{{ peak }}</small><small>0</small>
+          <small>{{ rateMode ? "100%" : peak }}</small><small>0</small>
           <svg viewBox="0 0 1000 180" preserveAspectRatio="none" role="img"
-            aria-label="涨停、炸板未封和跌停家数走势" @pointermove="locate"
+             :aria-label="rateMode ? '炸板率走势' : '涨停、炸板未封和跌停家数走势'" @pointermove="locate"
             @pointerleave="hover = undefined" @click="jump">
             <path v-for="v in [10,50,90,130,170]" :key="v" :d="'M0 '+v+' H1000'" stroke="#e2e9f1"/>
             <rect :x="x(current[0])" y="10" :width="1000-x(current[0])" height="160" fill="#f2f5f9" />
             <path :d="'M'+x(point[0])+' 10 V170'" stroke="#789" stroke-dasharray="5 4"/>
-            <g v-for="line in lines" :key="line.index">
+            <g v-if="rateMode">
+              <path :d="ratePath" stroke="#d28a22" stroke-width="2" vector-effect="non-scaling-stroke" fill="none"/>
+              <circle v-if="rate(point)!=null" :cx="x(point[0])" :cy="170-(rate(point)??0)*1.6" r="4" fill="#d28a22"/>
+            </g>
+            <template v-else><g v-for="line in lines" :key="line.index">
               <polyline fill="none" :stroke="line.ink" stroke-width="2" vector-effect="non-scaling-stroke"
                 :points="mood.curve.map(p=>x(p[0])+','+y(p[line.index])).join(' ')" />
               <circle :cx="x(point[0])" :cy="y(point[line.index])" r="4" :fill="line.ink"/>
-            </g>
+            </g></template>
           </svg>
           <div class="axis"><small>09:25</small><small>10:30</small><small>11:30 / 13:00</small><small>14:00</small><small>15:00</small></div>
         </div>
@@ -138,13 +163,18 @@ function jump(e: MouseEvent) {
                 {{ l.key }} 进 {{ l.partial ? '≥' : '' }}{{ l.next }} · {{ l.up }}/{{ l.total }} {{ percent(l.up,l.total) }}
               </button>
             </div>
+            <div class="row wrap">
+              <label><input type="checkbox" v-model="onlyMissed" />仅看未晋级</label>
+              <small>所选梯队已成交未晋级 {{ missed.length }} 只 · 均涨幅
+                <b :class="color(missedMean)">{{ pct(missedMean) }}</b> · 下跌 {{ missed.filter(x=>x.pct!<0).length }} 只</small>
+            </div>
             <div class="scroll">
               <table><thead><tr><th>股票</th><th>昨日连板</th><th>今日涨幅</th><th>当前晋级</th></tr></thead>
                 <tbody><tr v-for="row in yesterday" :key="row.code">
                   <td><button class="link" @click="r.select(row.code)">{{ r.names[row.code] || row.code }}</button></td>
                   <td>{{ row.partial ? '≥' : '' }}{{ row.level }}</td>
                   <td :class="color(row.pct ?? 0)">{{ change(row.pct) }}</td>
-                  <td>{{ row.pct == null ? '—' : row.promoted ? '已晋级' : '未晋级' }}</td>
+                  <td>{{ row.pct == null ? '—' : row.promoted ? '已晋级' : failed.has(row.code) ? '炸板未封' : '尚未触板' }}</td>
                 </tr></tbody>
               </table>
             </div>

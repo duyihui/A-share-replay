@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import date, timedelta, datetime
 import json
 import math
+import trading_days
 from pathlib import Path
 import sqlite3
 from threading import Lock, Thread, Event
@@ -191,7 +192,7 @@ class Plan(BaseModel):
 def run(plan):
     job.update(written=0,done=0,failed=0,errors=[])
     try:
-        if plan.mode=="local":
+        if plan.mode in ("local","local_gaps"):
             items=[p for p in sorted(root.glob("????????/tick_data.parquet"))
                    if plan.start.strftime("%Y%m%d")<=p.parent.name<=plan.end.strftime("%Y%m%d")]
         else:
@@ -203,8 +204,14 @@ def run(plan):
             if cancel.is_set():
                 return 0,None
             try:
-                if plan.mode=="local":
+                if plan.mode in ("local","local_gaps"):
                     rows=aggregate(item)
+                    if plan.mode=="local_gaps":
+                        if not rows:
+                            raise ValueError("分时文件缺少早盘或尾盘成交")
+                        return fill_gaps(rows),None
+                elif plan.mode=="gaps":
+                    return repair_code(item,plan.start,plan.end),None
                 else:
                     start=plan.start
                     if plan.mode=="increment" and item in latest:
@@ -217,7 +224,7 @@ def run(plan):
                 return save(rows),None
             except Exception as exc:
                 return 0,f"{item} · {exc}"
-        with ThreadPoolExecutor(max_workers=1 if plan.mode=="local" else 3) as pool:
+        with ThreadPoolExecutor(max_workers=1 if plan.mode in ("local","local_gaps") else 3) as pool:
             for n,(written,error) in enumerate(pool.map(work,items),1):
                 if cancel.is_set():
                     break
@@ -236,11 +243,11 @@ def run(plan):
 
 @router.post("/sync")
 def sync(plan:Plan):
-    if plan.mode not in ("local","range","increment") or not date(1990,1,1)<=plan.start<=plan.end<=date.today():
+    if plan.mode not in ("local","local_gaps","gaps","range","increment") or not date(1990,1,1)<=plan.start<=plan.end<=date.today():
         raise HTTPException(400,"日期范围或模式无效")
     if plan.end==date.today() and datetime.now().hour<15:
         raise HTTPException(400,"收盘前请选择昨日或更早日期")
-    if plan.mode!="local" and not plan.codes and not plan.all_market:
+    if plan.mode not in ("local","local_gaps") and not plan.codes and not plan.all_market:
         raise HTTPException(400,"请指定股票或勾选全市场")
     if set(plan.codes)-universe().keys():
         raise HTTPException(400,"请输入名单内的六位股票代码")
@@ -295,14 +302,9 @@ def ladder_days(before):
         cursor=before
         for i,d in enumerate(days[:15]):
             prior=date.fromisoformat(d)
-            if (cursor-prior).days>10:
+            if prior != trading_days.previous(cursor):
                 break
-            if (cursor-prior).days>1:
-                # Bridge holidays only where several independent tapes establish coverage.
-                coverage=conn.execute("SELECT count(*) FROM bars WHERE day=? AND source IN ('东方财富','搜狐','腾讯')",(d,)).fetchone()[0]
-                if coverage<3 and not (cursor.weekday()==0 and (cursor-prior).days==3):
-                    break
-            prev=days[i+1] if i+1<len(days) and (prior-date.fromisoformat(days[i+1])).days<=10 else ""
+            prev = str(trading_days.previous(prior))
             result.append((d,conn.execute("""SELECT a.code,a.c,coalesce(a.ref,b.c)
                 FROM bars a LEFT JOIN bars b ON b.code=a.code AND b.day=?
                 WHERE a.day=?""",(prev,d)).fetchall()))
@@ -314,3 +316,52 @@ def ladder_days(before):
 
 
 
+
+
+def fill_gaps(rows):
+    """Insert absent bars and fill blank references only for matching closes."""
+    if not rows:
+        return 0
+    with db() as conn:
+        conn.executemany("""INSERT INTO bars(code,day,o,h,l,c,vol,amount,ref,source,turnover,change,pct)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(code,day) DO UPDATE SET ref=excluded.ref
+            WHERE (bars.ref IS NULL OR bars.ref<=0) AND excluded.ref>0
+            AND round(bars.c,2)=round(excluded.c,2)""",
+            [tuple(row)+(None,)*(13-len(row)) for row in rows])
+        return conn.total_changes
+
+
+def repair_code(code,start,end):
+    with db() as conn:
+        known = {d for d, in conn.execute(
+            "SELECT day FROM bars WHERE code=? AND day BETWEEN ? AND ? AND ref>0 AND c>0",
+            (code,str(start),str(end)))}
+    missing = set(trading_days.dates(start,end))-known
+    if not missing or cancel.is_set():
+        return 0
+    rows = fetch(code,date.fromisoformat(min(missing)),date.fromisoformat(max(missing)))
+    if cancel.is_set():
+        return 0
+    matches = [r for r in rows if r[0]==code and r[1] in missing]
+    if not matches:
+        raise ValueError("未返回缺口日期的成交记录，可能停牌或未上市")
+    return fill_gaps(matches)
+
+
+@router.get("/coverage")
+def coverage(start:date,end:date):
+    if not date(1990,1,1)<=start<=end<=date.today() or (end-start).days>3660:
+        raise HTTPException(400,"请选择不超过十年的历史区间")
+    size = len(universe())
+    with db() as conn:
+        counts = {d:(n,k) for d,n,k in conn.execute(
+            """SELECT day,count(*),sum(CASE WHEN c>0 AND ref>0 AND vol>0 THEN 1 ELSE 0 END)
+               FROM bars WHERE day BETWEEN ? AND ? GROUP BY day""",(str(start),str(end)))}
+    rows=[]
+    for d in reversed(trading_days.dates(start,end)):
+        n,k = counts.get(d,(0,0))
+        local = (root/d.replace("-","")/"tick_data.parquet").is_file()
+        rows.append(dict(day=d,total=n,usable=k,local=local,
+                         status="无记录" if not n else "覆盖不足" if k<size*.8 else "达标"))
+    return dict(size=size,rows=rows,estimated=any(y not in trading_days.BREAKS for y in range(start.year,end.year+1)))

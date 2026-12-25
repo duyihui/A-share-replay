@@ -30,11 +30,22 @@ const job = ref<{
 const report = ref<{
   total: number;
   present: number;
+  daily_matched:number;daily_usable:number|null;
+  daily_count: number | null;
+  confirmed: string[];
+  unverified: string[];
+  outside: string[];
   missing: string[];
   abnormal: string[];
   invalid: number | null;
   issues: Record<string, string[]>;
 }>();
+const audit=ref<{rows:number;covered:number;missing:number;conflicts:string[][];unknown:string[][];fallback:string[][]}>();
+const auditQuery=ref(""), auditError=ref("");
+async function inspectIndustry(){
+  try { audit.value=await api("industry-audit");auditError.value=""; }
+  catch(e){auditError.value=String(e);}
+}
 const checking = ref(false);
 async function check() {
   checking.value = true;
@@ -71,7 +82,7 @@ const picked = computed(() => {
   return result;
 });
 const weekdays = computed(() =>
-  picked.value.filter((x) => ![0, 6].includes(new Date(x).getUTCDay())),
+  picked.value.filter((x) => ![0, 6].includes(new Date(x).getUTCDay()) && !r.dates.holidays?.includes(x)),
 );
 const exists = (d: string) => r.dates.merged.includes(d);
 const plan = computed(() =>
@@ -114,7 +125,7 @@ onMounted(() => {
   timer = window.setInterval(poll, 1500);
 });
 onUnmounted(() => clearInterval(timer));
-async function submit(repair = false, abnormal = false) {
+async function submit(repair = false, abnormal = false, confirmed_only = false) {
   if (abnormal && !confirm("仅重抓 " + day.value + " 的 " + report.value?.abnormal.length +
     " 只异常股票。通过校验的记录会替换对应股票全天行情，失败的保留原记录。继续吗？")) return;
   version++;
@@ -128,7 +139,7 @@ async function submit(repair = false, abnormal = false) {
       body: JSON.stringify({
         days: repair ? [day.value] : plan.value,
         repair,
-        abnormal,
+        abnormal, confirmed_only,
         workers: workers.value,
         skip: skip.value,
       }),
@@ -189,7 +200,7 @@ async function submit(repair = false, abnormal = false) {
         </button>
       </div>
       <div class="row wrap summary">
-        已选 {{ picked.length }} 天　跳过周末
+        已选 {{ picked.length }} 天　跳过周末及已知休市日
         {{ picked.length - weekdays.length }} 天　本地已有
         {{ weekdays.filter(exists).length }} 天
         <span class="up" v-if="!skip">重新合并可能覆盖已有文件</span>
@@ -255,13 +266,16 @@ async function submit(repair = false, abnormal = false) {
             >覆盖 {{ report.present }} / {{ report.total }} ·
             {{ ((100 * report.present) / report.total).toFixed(2) }}%</b
           >
+          <button v-if="report.confirmed.length" :disabled="job.busy" @click="submit(true,false,true)">
+            仅补日线有成交的 {{ report.confirmed.length }} 只
+          </button>
           <span>合并文件昨收异常 {{ report.invalid ?? "未核验" }}</span>
           <button
             v-if="report.missing.length"
             :disabled="job.busy"
             @click="submit(true)"
           >
-            补下载 {{ report.missing.length }} 只
+            尝试补齐全部差额 {{ report.missing.length }} 只
           </button>
           <button v-if="report.abnormal?.length" :disabled="job.busy" @click="submit(true,true)">
             重抓异常 {{ report.abnormal.length }} 只
@@ -271,6 +285,16 @@ async function submit(repair = false, abnormal = false) {
       <small
         >按当前股票名单比对合并文件，无合并文件时按分股文件名比对。停牌、未上市也可能无数据。</small
       >
+      <template v-if="report">
+        <p v-if="report.daily_count">当日有量日线中，分时覆盖 {{ report.daily_matched }}/{{ report.daily_count }}。
+          <b v-if="report.daily_usable!=null">未发现价格或时间异常 {{ report.daily_usable }} 只（{{ (100*report.daily_usable/report.daily_count).toFixed(2) }}%）</b>
+          <small>仅按本地有量日线计算，不能推断全部历史上市股票的覆盖率。</small>
+        </p>
+        <small>当日有量日线 {{ report.daily_count ?? "不可用" }} · 日线库可能不完整，未核实不代表停牌。</small>
+        <details v-for="(codes,label) in {'有日线成交但缺分时':report.confirmed,'未核实差额':report.unverified,'名单外有成交但缺分时（需更新名单）':report.outside}">
+          <summary>{{ label }} · {{ codes.length }} 只</summary>{{ codes.join(" · ") }}
+        </details>
+      </template>
       <template v-if="report?.issues">
         <small>异常重抓仅处理成交价、昨收价和时间异常。时段缺失及疑似重复仅供核查。</small>
         <details v-for="(codes, label) in report.issues">
@@ -281,6 +305,19 @@ async function submit(repair = false, abnormal = false) {
       <details v-if="report?.missing.length">
         <summary>查看未覆盖代码</summary>
         {{ report.missing.join(" · ") }}
+      </details>
+    </template>
+    <h3>问财行业映射</h3>
+    <button @click="inspectIndustry">核对行业路径</button>
+    <small>在回放设置中切换核对版和原始版。核对仅适用于行业，不改写名单或历史行情。</small>
+    <p v-if="auditError">{{ auditError }}</p>
+    <template v-if="audit">
+      <p>共 {{ audit.rows }} 条 · 缺路径 {{ audit.missing }} 条 · 核对后覆盖 {{ audit.covered }} 只</p>
+      <small>同代码有唯一行业路径时可补齐空路径。仅保留路径内名称，无匹配时取末级。缺少可靠路径则不归类。不同分类体系可能造成差异。</small>
+      <input type="search" aria-label="检索行业差异" placeholder="代码、股票或行业" v-model="auditQuery"/>
+      <details v-for="(items,label) in {'名称与路径不符':audit.conflicts,'路径待核实':audit.unknown,'采用末级行业':audit.fallback}" :key="label">
+        <summary>{{ label }} · {{ items.length }} 条</summary>
+        <div class="scroll"><div v-for="row in items.filter(x=>x.join(' ').includes(auditQuery.trim()))">{{ row.join(' · ') }}</div></div>
       </details>
     </template>
     <h3>任务预览</h3>

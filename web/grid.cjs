@@ -43,7 +43,7 @@ const { chromium } = require("playwright"),
     await chart.dblclick({ position: { x: 632, y: 82 } });
     await p.getByLabel("同屏坐标").selectOption("shared");
     await p.getByLabel("同屏坐标").selectOption("auto");
-    await chart.screenshot({ path: "../grid-preview.png" });
+    if (process.env.GRID_PREVIEW) await chart.screenshot({ path: process.env.GRID_PREVIEW });
     await chart.click({ position: { x: 632, y: 82 } });
     await click("逐笔交易");
     await click("返回对比");
@@ -51,6 +51,9 @@ const { chromium } = require("playwright"),
     await p.locator('[aria-label="复盘时间轴"]').press("ArrowLeft");
     await click("返回对比布局");
     await click("退出对比");
+    await p.getByLabel("分时价格与成交量").first().click({modifiers:["Shift"],position:{x:160,y:90}});
+    await p.locator('[title="回到该秒分时"]').first().click();
+    await p.getByLabel("分时价格与成交量").first().waitFor();
     assert.deepEqual(errors, []);
     console.log("PASS");
   } finally {

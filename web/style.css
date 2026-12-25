@@ -513,3 +513,29 @@ th[aria-sort]:not([aria-sort="none"]) .sort {
 @media(max-width:1150px){.divider{display:none;}}
 @media(max-width:850px){.app-header .tools { width:100%; justify-content:flex-end; } .app-header h1{margin-right:auto}}
 @media(max-width:540px){.app-header button{font-size:12px;padding:5px;} .app-header h1{font-size:16px} .app-header .tools{justify-content:space-between}}
+
+.workspace.single {grid-template-columns:minmax(0,1fr)}
+.workspace > .market {grid-column:1/-1}
+.pane-tools button {padding:4px 9px;font-size:13px}
+.pane-tools {gap:6px}
+@media(min-width:1151px){
+  .workspace.side > .market {grid-column:1;grid-row:1;max-height:780px;overflow:auto}
+  .workspace.side > .divider {grid-column:2;grid-row:1}
+  .workspace.side > .stock {grid-column:3;grid-row:1}
+  .workspace.side > .ranking {grid-column:1/-1;grid-row:2}
+  .workspace.side .market nav {flex-wrap:wrap;gap:4px}
+  .workspace.side .market nav button {padding:6px}
+  .workspace.side .market .columns {grid-template-columns:minmax(0,1fr)}
+  .workspace.side .market .scroll {max-height:370px}
+}
+@media(max-width:1150px){
+  .workspace.side > .market {order:-1;max-height:480px;overflow:auto}
+  .workspace.side > .ranking {order:1}
+  .workspace {grid-template-columns:minmax(0,1fr)}
+}
+
+.pane-tools .chosen {color:var(--link);border-color:var(--link);background:var(--selected)}
+.stock select[aria-label="关联板块"] {max-width:140px}
+.workspace.side .market .row {flex-wrap:wrap}
+.workspace.side .market .trace {min-width:0}
+.workspace.side .market table {white-space:nowrap}

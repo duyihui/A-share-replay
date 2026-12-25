@@ -9,6 +9,11 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 from replay_cache import stamp
+from trading_days import previous as previous_session
+
+
+def trusted_close(engine,code):
+    return getattr(engine,"close_sources",{}).get(code) != "首笔估算"
 
 
 def bounds(code, name, close):
@@ -51,7 +56,8 @@ def index_events(e, q):
         def add(i, kind, detail):
             t = int(sec[i])
             rows.append((t, [f"{t//3600:02}:{t//60%60:02}:{t%60:02}",code,kind,detail]))
-        for mask, hit, leave in [(p == up,"封涨停","炸涨停"),(p == down,"封跌停","开跌停")]:
+        limits = [(p == up,"封涨停","炸涨停"),(p == down,"封跌停","开跌停")] if trusted_close(e,code) else []
+        for mask, hit, leave in limits:
             for i in np.flatnonzero(np.diff(mask, prepend=False)):
                 add(i, hit if mask[i] else leave, f"¥{p[i]/100:.2f} · {(p[i]/close-100):+.2f}%")
         if q.rise is None and q.fall is None:
@@ -151,9 +157,7 @@ def previous_boards(e, day):
     history = prior_limits(e, day) if hasattr(e, "stock_name_map") else {}
     sessions = []
     while len(sessions) < 15:
-        day -= timedelta(days=1)
-        if day.weekday() >= 5:
-            continue
+        day = previous_session(day)
         previous = history.get(str(day))
         if not previous:
             path = daily.root / day.strftime("%Y%m%d") / "tick_data.parquet"
@@ -184,13 +188,51 @@ def previous_boards(e, day):
     return sessions, streaks
 
 
-def mood(e, q, snap=None, mapping=None):
+def board_stream(e, q):
     # The same event stream drives the monitor, pools and minute-end curve.
     if not hasattr(e, "_board_stream"):
         times, rows = index_events(e, q)
         e._board_stream = [(t, row[1], row[2]) for t, row in zip(times, rows)
                            if row[2] in ("封涨停", "炸涨停", "封跌停", "开跌停")]
-    events = e._board_stream
+    return e._board_stream
+
+
+def rotation(e, q, mapping):
+    """Quarter-hour snapshots plus the playback second. Never rank by later data."""
+    events = board_stream(e, q)
+    points = [t for start, end in ((34200,41400),(46800,54000))
+              for t in range(start,end+1,900) if t < q.second]
+    points.append(q.second)
+    sealed = set()
+    counts = defaultdict(int)
+    history = []
+    cursor = 0
+    for at in points:
+        while cursor < len(events) and events[cursor][0] <= at:
+            _, code, kind = events[cursor]
+            cursor += 1
+            if kind == "封涨停" and code not in sealed:
+                sealed.add(code)
+                delta = 1
+            elif kind == "炸涨停" and code in sealed:
+                sealed.remove(code)
+                delta = -1
+            else:
+                continue
+            for name in set(mapping.get(code, ())):
+                counts[name] += delta
+        history.append(dict(counts))
+    rows = []
+    for name in counts:
+        values = [frame.get(name,0) for frame in history]
+        if max(values):
+            rows.append(dict(name=name, values=values))
+    rows.sort(key=lambda row:(-row["values"][-1], -max(row["values"]), row["name"]))
+    return dict(points=points, rows=rows, kind=q.kind, source=q.source)
+
+
+def mood(e, q, snap=None, mapping=None):
+    events = board_stream(e, q)
     pool, sealed, down = {}, set(), set()
     curve = []
     cursor = 0
@@ -216,7 +258,7 @@ def mood(e, q, snap=None, mapping=None):
     prior = sessions[0][1] if sessions else {}
     stocks = snap["stocks"] if snap else {}
     def change(code):
-        return stocks.get(code, {}).get("pct_change")
+        return stocks.get(code, {}).get("pct_change") if trusted_close(e,code) else None
 
     previous = [dict(code=c, level=n, partial=partial, pct=change(c), promoted=c in sealed)
                 for c, (n, partial) in sorted(streaks.items())]
@@ -251,11 +293,18 @@ def momentum(mapping, moves, threshold):
     groups = {}
     for code,change in moves.items():
         for sector in mapping.get(code,()):
-            a = groups.setdefault(sector,[0.,0,0])
+            a = groups.setdefault(sector,[0.,0,0,0])
             a[0] += change
             a[1] += 1
             a[2] += int(change >= threshold)
-    result = [dict(name=k,speed=v/n,count=n,rising=r) for k,(v,n,r) in groups.items()]
+            a[3] += int(change > 0)
+    result = []
+    for name, (total, count, rising, positive) in groups.items():
+        speed = total/count
+        # Bound the speed component so a single outlier cannot dominate.
+        strength = 40*positive/count + 30*rising/count + 30*min(1,max(0,speed/threshold))
+        result.append(dict(name=name, speed=speed, count=count, rising=rising,
+                           breadth=positive/count, strength=round(strength, 1)))
     return sorted(result,key=lambda g:-g["speed"])
 
 

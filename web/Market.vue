@@ -2,6 +2,15 @@
 import { computed, ref, watch } from "vue";
 import { useReplay, pct, color, fmt, kinds, seconds, clock } from "./replay";
 import { useHoverHold, useRanking } from "./sort";
+import SectorFocus from "./SectorFocus.vue";
+import Research from "./Research.vue";
+import Timeline from "./Timeline.vue";
+import MarketCycle from "./MarketCycle.vue";
+import CrossDay from "./CrossDay.vue";
+import Effects from "./Effects.vue";
+import Mainline from "./Mainline.vue";
+import Activity from "./Activity.vue";
+import Rotation from "./Rotation.vue";
 import Sentiment from "./Sentiment.vue";
 const r = useReplay(),
   s = r.settings;
@@ -10,15 +19,38 @@ const lead = ref(0);
 const kind = ref(""),
   search = ref(""),
   only = ref(false);
-const records = computed(() =>
+const compact = ref(false), boardsOnly = ref(false);
+const filtered = computed(() =>
   r.log.filter(
     (x) =>
+      (!boardsOnly.value || x[2].includes("停")) &&
       (!kind.value || x[2] === kind.value) &&
       (!only.value || r.selected.some((v) => v.code === x[1])) &&
       (x[1] + r.names[x[1]]).includes(search.value.trim()),
   ),
 );
-watch([kind, search, only], () => (page.value = 0));
+// Rows arrive newest first. Keep every board transition, even within one second.
+const records = computed(() => {
+  if (!compact.value) return filtered.value;
+  const last = new Map<string, {at:number; row:string[]}>();
+  const result:string[][] = [];
+  for (const x of filtered.value) {
+    if (!["快速拉升","快速下挫"].includes(x[2])) {
+      result.push(x);
+      continue;
+    }
+    const key = x[1]+x[2], at = seconds(x[0]), prev = last.get(key);
+    if (prev && prev.at - at < 60) {
+      prev.row[4] = String(Number(prev.row[4])+1);
+    } else {
+      const row = [...x.slice(0,4),"1"];
+      last.set(key,{at,row});
+      result.push(row);
+    }
+  }
+  return result;
+});
+watch([kind, search, only, compact, boardsOnly], () => (page.value = 0));
 watch(
   () => records.value.length,
   (n) => {
@@ -26,12 +58,22 @@ watch(
   },
 );
 const mood = computed(() => r.frame?.mood);
-const alerts = computed(() =>
-  r.frame?.momentum
-    ?.filter((x) => x.rising >= 3)
-    .sort((a, b) => b.rising - a.rising)
-    .slice(0, 5),
-);
+const strong = ref(false);
+const momentumRows = computed(() => {
+  const list = r.frame?.momentum ?? [];
+  return strong.value ? list.filter(g=>g.count>=3).sort((a,b)=>b.strength-a.strength || b.count-a.count) : list;
+});
+const prior = ref(new Map<string,number>());
+watch([momentumRows,()=>r.frame?.second], ([,at], [old,before]) => {
+  prior.value = at != null && before != null && at > before
+    ? new Map(old.map((g,i)=>[g.name,i])) : new Map();
+});
+watch([strong,()=>s.kind,()=>s.source,()=>s.window,()=>s.threshold,()=>r.day,()=>r.section],
+  ()=>{ prior.value.clear(); },{flush:"post"});
+function rankMove(name:string,i:number) {
+  const old = prior.value.get(name);
+  return old == null || i === old ? "" : old > i ? "↑"+(old-i) : "↓"+(i-old);
+}
 const sort = ref("涨幅降序");
 const { held, rows, hold, release } = useHoverHold(() => r.frame, [
   () => r.day, () => r.playing, () => r.section, () => s.kind, () => s.source,
@@ -39,7 +81,7 @@ const { held, rows, hold, release } = useHoverHold(() => r.frame, [
 ]);
 const members = computed(() =>
   [...(rows.value?.sector === s.sector ? rows.value.members : [])].sort((a, b) =>
-    sort.value === "成交量"
+    sort.value === "成交额" ? (b.amount??0)-(a.amount??0) : sort.value === "成交量"
       ? b.volume - a.volume
       : sort.value === "涨幅降序"
         ? b.pct_change - a.pct_change
@@ -49,7 +91,9 @@ const members = computed(() =>
 const groups = computed(() => rows.value?.sectors[s.kind] || []);
 // Select once on entry, never chase changing leaders while the user studies a stock.
 watch(() => s.sector, (name, _, cleanup) => {
-  if (!name || r.comparing) return;
+  const linked=r.linkedSector===name;
+  r.linkedSector="";
+  if (!name || r.comparing || linked) return;
   const stop = watch(members, (list) => {
     if (!list.length) return;
     stop();
@@ -71,6 +115,15 @@ const columns = {
 } as const;
 const { toggle, direction } = useRanking(s.sectorOrder);
 const extremes = computed(() => members.value.filter(x => Math.abs(x.pct_change) > 30));
+const breadth = computed(() => {
+  const values = members.value.map(x=>x.pct_change).filter(Number.isFinite).sort((a,b)=>a-b);
+  const n = values.length, mid = Math.floor(n/2);
+  if (!n) return;
+  return {
+    positive: (100 * values.filter(v=>v>0).length / n).toFixed(1),
+    median: (values[mid]+values[Math.floor((n-1)/2)])/2,
+  };
+});
 const summary = computed(() => {
   const m = members.value,
     n = m.length;
@@ -89,10 +142,20 @@ const summary = computed(() => {
         v-for="v in [
           '板块排行',
           '板块涨速',
+          '板块轮动',
+          '主线追踪',
+          '跨日主线',
+          '赚钱效应',
+          '成交占比',
+          '昨日热点',
           '短线情绪',
+          '情绪周期',
           '板块热度',
           '热力图',
           '拉升板块',
+          '条件选股',
+          '多日对比',
+          '事件时间线',
           '异动监控',
         ]"
         :class="{ chosen: r.section === v }"
@@ -105,7 +168,26 @@ const summary = computed(() => {
       </button>
     </nav>
     <small v-if="held" class="held-label">已固定 {{ clock(held.at) }} · 移开鼠标恢复</small>
-    <template v-if="r.section === '短线情绪'">
+    <div class="row wrap" v-if="r.section==='异动监控'">
+      <label><input type="checkbox" v-model="s.resonance" />板块共振提醒</label>
+      <small v-if="s.resonance">按{{ kinds[s.kind] }} · 近 {{ s.window }} 分钟同板块至少 3 只涨幅 ≥ {{ s.threshold }}% · {{ s.monitor?"当前快照":"监控已暂停" }}</small>
+    </div>
+    <div v-if="!s.sector && ((r.section==='异动监控' && s.resonance && s.monitor) || r.section==='板块涨速') && r.frame?.resonance?.length">
+      <div v-for="g in r.frame.resonance" :key="g.name" class="row wrap rapid">
+        <b class="up">{{ g.linked?"选股共振":g.count>=5 && g.count/g.total>=0.2?"强共振":"集体拉升" }}</b>
+        <button @click="r.section='板块涨速';s.sector=g.name">{{ g.name }} · {{ g.count }}/{{ g.total }} 只</button>
+        <button v-for="[code,v] in g.leaders" :key="code" class="link" @click="r.select(code)">{{ r.names[code] }} {{ pct(v) }}</button>
+      </div>
+    </div>
+    <Research v-if="r.section==='条件选股'||r.section==='多日对比'" :key="r.section"/>
+    <Effects v-else-if="r.section==='赚钱效应'" :key="r.day"/>
+    <Timeline v-else-if="r.section==='事件时间线'" />
+    <template v-else-if="r.section==='情绪周期'">
+      <MarketCycle v-if="r.frame?.cycle" :data="r.frame.cycle" :key="r.day"/>
+      <p v-else>正在计算全市场涨跌分布…</p>
+    </template>
+    <Rotation v-else-if="r.section === '板块轮动'" />
+    <template v-else-if="r.section === '短线情绪'">
       <Sentiment v-if="mood" :mood="mood" />
       <p v-else>正在核对历史收盘行情…</p>
     </template>
@@ -175,6 +257,10 @@ const summary = computed(() => {
             </option>
           </select></label
         >
+        <label><input type="checkbox" v-model="boardsOnly" />仅停板事件</label>
+        <label title="同股同向快速拉升或下挫，保留最近一条和次数，停板事件逐条显示">
+          <input type="checkbox" v-model="compact" />合并 60 秒内同向异动
+        </label>
         <button :disabled="page === 0" @click="page--">上一页</button>
         <small
           >{{ page + 1 }} /
@@ -201,6 +287,7 @@ const summary = computed(() => {
                   class="link"
                   @click="
                     r.seek(seconds(row[0]) - lead);
+                    r.select(row[1]);
                     page = 0;
                   "
                 >
@@ -213,7 +300,7 @@ const summary = computed(() => {
                 </button>
               </td>
               <td :class="/涨|拉升/.test(row[2]) ? 'up' : 'down'">
-                {{ row[2] }}
+                {{ row[2] }}<small v-if="Number(row[4]) > 1"> ×{{ row[4] }}</small>
               </td>
               <td>{{ row[3] }}</td>
             </tr>
@@ -231,12 +318,16 @@ const summary = computed(() => {
         ><span class="up">上涨 {{ summary[1] }}</span
         ><span class="down">下跌 {{ summary[2] }}</span
         >共 {{ members.length }} 只 · {{ summary[3] }} 手
+        <span v-if="breadth" title="按当前已成交成分股统计">上涨占比 {{ breadth.positive }}% · 中位数 <b :class="color(breadth.median)">{{ pct(breadth.median) }}</b></span>
         <select v-model="sort">
           <option>涨幅降序</option>
           <option>涨幅升序</option>
           <option>成交量</option>
+          <option>成交额</option>
         </select>
       </div>
+      <SectorFocus v-if="rows?.focus && rows.sector===s.sector && rows.focus.kind===s.kind && rows.focus.source===s.source"
+        :key="s.sector" :data="rows.focus" :members="members" />
       <details v-if="extremes.length">
         <summary>含 {{ extremes.length }} 只涨跌幅超过 ±30% 的股票，按实际涨跌幅计入均值</summary>
         <button v-for="x in extremes" :key="x.stock_code" class="link" @click="r.select(x.stock_code)">
@@ -250,7 +341,7 @@ const summary = computed(() => {
               <th>股票</th>
               <th>最新价</th>
               <th>涨跌幅</th>
-              <th>成交量（手）</th>
+              <th>成交量（手）</th><th>成交额（万）</th><th>首次触板</th><th>炸板次数</th><th title="最近一次封板至当前，扣除午休及开盘前时间">连续封板</th>
             </tr>
           </thead>
           <tbody @pointerenter="hold($event, r.playing, r.now)" @pointerleave="release" @pointercancel="release">
@@ -263,6 +354,9 @@ const summary = computed(() => {
               <td>{{ x.price.toFixed(2) }}</td>
               <td :class="color(x.pct_change)">{{ pct(x.pct_change) }}</td>
               <td>{{ fmt(x.volume) }}</td>
+              <td>{{ x.amount==null?"—":fmt(Math.round(x.amount/10000)) }}</td>
+              <td><button v-if="x.first!=null" class="link" @click="r.seek(x.first)">{{ clock(x.first) }} · {{ x.sealed?"封板":"已开" }}</button><span v-else>—</span></td>
+              <td>{{ x.breaks??"—" }}</td><td>{{ x.duration==null?"—":clock(x.duration) }}</td>
             </tr>
           </tbody>
         </table>
@@ -282,22 +376,26 @@ const summary = computed(() => {
         >
         <small v-else>点击查看成分股{{ r.comparing ? "" : "，联动首位个股分时" }}</small>
       </div>
-      <template v-if="r.section === '板块涨速'">
+      <CrossDay v-if="r.section==='跨日主线'" :key="r.day+s.kind+s.source"/>
+      <Mainline v-else-if="r.section==='主线追踪'" />
+      <Activity v-else-if="r.section==='成交占比' || r.section==='昨日热点'" />
+      <template v-else-if="r.section === '板块涨速'">
         <small
           >近 {{ s.window }} 个交易分钟等权涨速 · 3 只及以上涨幅达到
           {{ s.threshold }}% 时预警</small
         >
-        <div class="row wrap rapid" v-if="alerts?.length">
-          <b class="up">集体拉升</b>
-          <button v-for="g in alerts" @click="s.sector = g.name">
-            {{ g.name }} · {{ g.rising }} 只
-          </button>
+        <div class="row wrap">
+          <button :class="{chosen:!strong}" @click="strong=false">按涨速</button>
+          <button :class="{chosen:strong}" @click="strong=true">按综合强度</button>
+          <small v-if="strong">至少 3 只成交 · 区间上涨占比 40 分，达标占比 30 分，均涨速相对阈值 0–30 分</small>
         </div>
         <div class="scroll">
           <table>
             <thead>
               <tr>
                 <th>板块</th>
+                <th title="相对上一帧">名次</th>
+                <th>强度</th><th>上涨占比</th>
                 <th>区间涨速</th>
                 <th>拉升家数</th>
                 <th>成交家数</th>
@@ -305,7 +403,7 @@ const summary = computed(() => {
             </thead>
             <tbody>
               <tr
-                v-for="g in r.frame?.momentum?.slice(0, s.count)"
+                v-for="(g,i) in momentumRows.slice(0, s.count)"
                 :key="g.name"
               >
                 <td>
@@ -313,6 +411,8 @@ const summary = computed(() => {
                     {{ g.name }}
                   </button>
                 </td>
+                <td>{{ i+1 }} {{ rankMove(g.name,i) }}</td>
+                <td>{{ g.strength }}</td><td>{{ (100*g.breadth).toFixed(0) }}%</td>
                 <td :class="color(g.speed)">{{ pct(g.speed) }}</td>
                 <td>{{ g.rising }}</td>
                 <td>{{ g.count }}</td>
@@ -389,7 +489,7 @@ const summary = computed(() => {
           </tbody>
         </table>
       </div>
-      <p v-if="!groups.length && r.section !== '拉升板块'">暂无板块数据</p>
+      <p v-if="!groups.length && !['拉升板块','跨日主线','主线追踪','昨日热点','成交占比'].includes(r.section)">暂无板块数据</p>
     </template>
   </section>
 </template>

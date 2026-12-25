@@ -142,7 +142,7 @@ export default function render({parentElement, data}) {
     };
     canvas.onclick=data.seek ? e=>{
       if(e.offsetX>=left && e.offsetX<=right && e.offsetY>=top && e.offsetY<=bottom)
-        data.seek(timeAt(e.offsetX));
+        data.seek(timeAt(e.offsetX), e.shiftKey);
     } : null;
     const barWidth=Math.max(1,unit*.82);
     for(const [m,total,b,s,u] of bars){

@@ -1,6 +1,21 @@
 """Local replay API. Bounded day cache with independent browser clocks."""
 import asyncio
+import activity
+import mainline
+import lead_analysis
+import cross_day
+import service_version
+import industry_audit
+import timeline
+import trading_days
+import market_cycle
+from functools import lru_cache
+import sector_focus
+import sector_flow
+import journals
 import insights
+import research
+import simulation
 import daily
 import json
 import logging
@@ -8,6 +23,8 @@ import math
 import os
 import re
 import shutil
+import sqlite3
+from contextlib import closing
 from contextlib import contextmanager
 from collections import defaultdict, OrderedDict
 from datetime import date, datetime, timedelta
@@ -30,6 +47,7 @@ from replay_engine import ReplayEngine
 
 app = FastAPI(title="A 股复盘", docs_url=None, redoc_url=None)
 app.include_router(daily.router)
+app.include_router(journals.router)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 app.add_middleware(GZipMiddleware, minimum_size=1500)
 root = Path("data")
@@ -48,6 +66,27 @@ def tick_dir(day):
 def audit_file(merged):
     _, size, modified = stamp(merged)
     return merged.parent / ".cache" / f"quality-{size}-{modified}.json"
+
+
+def daily_traded(day):
+    db = root / "daily" / "bars.sqlite"
+    if not db.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            return {code for code, in conn.execute(
+                "SELECT code FROM bars WHERE day=? AND vol>0", (day.isoformat(),))}
+    except sqlite3.Error:
+        logging.warning("无法读取日线，跳过交叉校验")
+        return None
+
+
+@app.get("/api/industry-audit")
+def industry_report():
+    try:
+        return industry_audit.audit(stamp(SECTOR_MAPPING_CONFIG["iwencai_files"]["industry"]))[1]
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422,"行业路径核对不可用，请改用原始映射") from exc
 
 
 @app.get("/api/quality/{day}")
@@ -72,7 +111,16 @@ def quality(day: date):
                                                abnormal=len(suspect))), encoding="utf8")
         except OSError:
             logging.warning("校验摘要未保存")
-    return dict(total=len(expected),present=len(codes & expected),missing=sorted(expected-codes),
+    traded = daily_traded(day)
+    evidence = traded or set()
+    compared = evidence & codes
+    usable = compared - suspect
+    return dict(daily_matched=len(compared), daily_usable=len(usable) if issues else None,
+                daily_count=None if traded is None else len(traded),
+                confirmed=sorted((expected - codes) & evidence),
+                unverified=sorted(expected - codes - evidence),
+                outside=sorted(evidence - expected - codes),
+                total=len(expected),present=len(codes & expected),missing=sorted(expected-codes),
                 abnormal=sorted(suspect & expected),
                 issues=issues,invalid=len(set(issues["昨收无效"]) | set(issues["昨收不一致"])) if issues else None)
 
@@ -125,6 +173,11 @@ def clear_cache(day: date):
     return {"cleared": True}
 
 
+@app.get("/api/service")
+def service_info():
+    return dict(application="a-share-replay", version=service_version.VERSION, pid=os.getpid())
+
+
 @app.get("/api/dates")
 def dates():
     available, merged = set(), set()
@@ -138,7 +191,7 @@ def dates():
         path = tick_dir(day)
         if day in merged or (not (path / PENDING).exists() and next(path.glob("*.parquet"), None)):
             available.add(day)
-    return dict(insights=True,days=sorted(available, reverse=True), merged=sorted(merged), today=date.today())
+    return dict(insights=True,holidays=trading_days.holidays(),days=sorted(available, reverse=True), merged=sorted(merged), today=date.today())
 
 
 def market(day):
@@ -174,6 +227,35 @@ def market(day):
     return candidate
 
 
+comparison_lock = Lock()
+
+
+@lru_cache(maxsize=24)
+def comparison_curve(day, signature):
+    # A separate engine avoids displacing the live replay or holding market_lock.
+    e = ReplayEngine(str(tick_dir(day)))
+    if not e.load_all_stocks_parallel(max_workers=2, retain=False):
+        raise ValueError("行情为空")
+    return market_cycle._series(e.fast_data_cache,day,e.close_sources)[0]
+
+
+@app.get("/api/comparison-curve/{day}")
+def comparison_day(day:date, before:date):
+    if day >= before:
+        raise HTTPException(400,"只能比较回放日前的行情")
+    path = tick_dir(day)
+    folder = path.parent if path.name=="tick" else path
+    merged = folder/"tick_data.parquet"
+    if not merged.is_file():
+        raise HTTPException(404,"没有合并分时文件")
+    signature = (stamp(merged),stamp(folder/f"stock_pre_close_{day:%Y%m%d}.csv"))
+    with comparison_lock:
+        try:
+            return comparison_curve(day,signature)
+        except (ValueError, OSError, RuntimeError, KeyError) as exc:
+            raise HTTPException(422,"无法计算历史情绪曲线") from exc
+
+
 @app.get("/api/day/{day}")
 def stocks(day: date):
     with market_lock:
@@ -192,10 +274,18 @@ def trades(day: date, code: str):
         times = (df.datetime - df.datetime.dt.normalize()).dt.total_seconds().astype(int)
         sides = pd.to_numeric(df["buyorsell"], errors="coerce") if "buyorsell" in df else pd.Series(-1, index=df.index)
         close = float(e.fast_data_cache[code][3])
-        return dict(times=times.tolist(), prices=df.price.tolist(), volumes=df.vol.astype(int).tolist(),
-                    boards=insights.board_events(code, e.get_stock_name(code), close, df.price),
+        trusted = insights.trusted_close(e,code)
+        return dict(close_source=e.close_sources.get(code),bounds=insights.bounds(code, e.get_stock_name(code), close) if trusted else None, times=times.tolist(), prices=df.price.tolist(), volumes=df.vol.astype(int).tolist(),
+                    boards=insights.board_events(code, e.get_stock_name(code), close, df.price) if trusted else [],
                     sides=sides.where(sides.isin([0, 1]), -1).astype(int).tolist(),
                     close=close)
+
+
+@app.get("/api/board-history/{day}/{code}")
+def board_history(day: date, code: str):
+    if len(code)!=6 or not code.isascii() or not code.isdigit():
+        raise HTTPException(422, "股票代码应为六位数字")
+    return research.history(root, dates()["merged"], day, code)
 
 
 class Query(BaseModel):
@@ -209,7 +299,7 @@ class Query(BaseModel):
     sector_sort: Literal["sector", "avg_pct_change", "stock_count", "total_volume"] = "avg_pct_change"
     sector_asc: bool = False
     speed_percent: bool = False
-    source: Literal["iwencai", "eastmoney"] = "iwencai"
+    source: Literal["iwencai", "checked", "eastmoney"] = "checked"
     kind: Literal["industry", "concept", "region"] = "industry"
     sector: str = ""
     count: int = Field(15, ge=5, le=50)
@@ -223,10 +313,92 @@ class Query(BaseModel):
     pause: str = ""
     extra_pause: list[str] = Field(default_factory=list)
     rank_count: int = Field(20,ge=1,le=100)
+    rules: research.Rules | None = None
+    compare_days: bool = False
+    flow_limit: int = Field(0,ge=0,le=10)
+    flow_kind: Literal["industry","concept","region"] | None = None
+    flow_sort: Literal["net","negative","in","out"] = "net"
+    flow_search: str = Field("",max_length=60)
+    flow_name: str = Field("",max_length=200)
+    flow_page: int = Field(0,ge=0)
+    timeline: bool = False
+    event_filter: Literal["全部","重点","停板","涨速","板块","情绪"] = "重点"
+    event_page: int = Field(0,ge=0)
+    cycle: bool = False
+    cross: bool = False
+    effects: bool = False
+    lead_name: str = Field("",max_length=200)
+    mainline: bool = False
+    activity: bool = False
+    prior_hot: bool = False
+    resonance: bool = False
+    focus: bool = False
+    rotation: bool = False
     sentiment: bool = False
+    active_only: bool = False
+    selected_code: str = Field("", max_length=12)
+    sector_table: bool = True
+    stock_table: bool = True
     momentum: bool = False
     rapid: bool = False
-    threshold: float = 3
+    threshold: float = Field(3, gt=0)
+
+
+class Backtest(Query):
+    rules: research.Rules
+    horizon: Literal[5, 15, 30] = 15
+
+
+def research_market(q):
+    with market_lock:
+        e = market(q.day)
+        files = SECTOR_MAPPING_CONFIG[("iwencai" if q.source=="checked" else q.source) + "_files"]
+        maps = e._sector_maps(q.source, tuple(stamp(files[k]) for k in dimensions))
+        mapping = maps[dimensions.index(q.kind)]
+    return e, mapping
+
+
+@app.post("/api/backtest")
+def backtest(q: Backtest):
+    e, mapping = research_market(q)
+    return research.backtest(e, q, mapping)
+
+
+class Simulation(Backtest):
+    days: list[date] = Field(min_length=1,max_length=10)
+    capital: int = Field(100000, ge=1000, le=100000000)
+    slots: int = Field(5, ge=1, le=20)
+    rate: float = Field(3, ge=0, le=100)
+    slip: int = Field(1, ge=0, le=100)
+    exit_at: int = Field(34200, ge=34200, le=54000)
+    take: float = Field(0, ge=0, le=100)
+    loss: float = Field(0, ge=0, le=100)
+    trail: float = Field(0, ge=0, le=100)
+    allocation: Literal["equal","cash","fixed"] = "equal"
+    fixed: int = Field(10000, ge=1, le=100000000)
+
+
+@app.post("/api/simulation")
+def simulate(q: Simulation):
+    if 41400 < q.exit_at < 46800:
+        raise HTTPException(422,"定时卖出不能设在午休期间")
+    if (len(set(q.days)) != len(q.days) or max(q.days)>q.day or
+            not set(q.days).issubset(dates()["merged"]) or not 34200<=q.second<=54000):
+        raise HTTPException(422,"请选择不晚于回放日的合并行情，且回放时间在开盘到收盘之间")
+    return simulation.run(q, research_market)
+
+
+@app.post("/api/timeline/{action}")
+def review_events(action: Literal["next","report"], q: Query):
+    with market_lock:
+        e = market(q.day)
+        files = SECTOR_MAPPING_CONFIG[("iwencai" if q.source=="checked" else q.source) + "_files"]
+        maps = e._sector_maps(q.source, tuple(stamp(files[k]) for k in dimensions))
+        mapping = maps[dimensions.index(q.kind)]
+        if action=="next":
+            return {"at":timeline.next_time(e,q,mapping)}
+        at = datetime.combine(q.day,datetime.min.time())+timedelta(seconds=q.second)
+        return timeline.report(e,q,mapping,e.get_snapshot_at_time(at))
 
 
 def snapshot(q):
@@ -235,24 +407,24 @@ def snapshot(q):
         stop, found = insights.interval(e, q) if q.monitor else (None, [])
         if stop is not None:
             q = q.model_copy(update={"second":stop})
-        files = SECTOR_MAPPING_CONFIG[q.source + "_files"]
+        files = SECTOR_MAPPING_CONFIG[("iwencai" if q.source=="checked" else q.source) + "_files"]
         maps = e._sector_maps(q.source, tuple(stamp(files[k]) for k in dimensions))
         e.industry_map, e.concept_map, e.region_map = maps
         snap = e.get_snapshot_at_time(datetime.combine(q.day, datetime.min.time()) + timedelta(seconds=q.second))
         leaders = e.stock_leaders(snap, q.mode, q.rank_count, speed_percent=q.speed_percent,
-                                  window=q.window, sort_by=q.stock_sort, ascending=q.stock_asc)
+                                  window=q.window, sort_by=q.stock_sort, ascending=q.stock_asc) if q.stock_table else None
         sectors = {
             k: e.calculate_sector_rankings(
                 snap, k, max(q.count, 30),
                 sort_by=q.sector_sort if k == q.kind else "avg_pct_change",
                 ascending=k == q.kind and q.sector_asc,
-            ).to_dict("records") for k in dimensions
+            ).to_dict("records") for k in dimensions if q.sector_table and (not q.active_only or k == q.kind)
         }
         mapping = maps[dimensions.index(q.kind)]
         members = [dict(stock_code=c, stock_name=e.get_stock_name(c), **s) for c, s in snap["stocks"].items()
-                   if q.sector and q.sector in mapping.get(c, ())]
+                   if q.sector in mapping.get(c, ())] if q.sector else []
         rapid = {}
-        moves = dict(insights.changes(e,q,snap)) if q.rapid or q.momentum else {}
+        moves = dict(insights.changes(e,q,snap)) if q.rules or q.rapid or q.momentum or q.resonance else {}
         if q.rapid:
             rises = [dict(stock_code=c) for c,v in moves.items() if v >= q.threshold]
             for k, groups in zip(dimensions, maps):
@@ -267,15 +439,32 @@ def snapshot(q):
         for code in q.portfolio:
             if code in e.fast_data_cache:
                 # The chart may substitute the day's first trade for a missing prior close.
-                close = float(e.pre_close_map.get(code) or 0)
+                close = (float(e.fast_data_cache[code][3]) if e.close_sources.get(code) in
+                         ("行情昨收","独立昨收") else 0)
                 price = snap["stocks"].get(code, {}).get("price") or 0
                 quotes[code] = (float(price) if math.isfinite(price) else 0,
                                 close if math.isfinite(close) else 0)
         return dict(second=q.second,stats=snap["stats"], speed_percent=q.speed_percent, watchlist=watchlist,
                     quotes=quotes,
                     ranking=[q.stock_sort or q.mode, q.stock_asc, q.rank_count, q.window, q.speed_percent],
-                    leaders=json.loads(leaders.to_json(orient="records")),
+                    affiliation=dict(code=q.selected_code,source=q.source,
+                                     groups={k:sorted(set(m.get(q.selected_code, ()))) for k,m in zip(dimensions,maps)}) if q.selected_code else None,
+                    leaders=json.loads(leaders.to_json(orient="records")) if leaders is not None else [],
                     sector=q.sector, sectors=sectors, members=members, events=found, rapid=rapid, stop=stop,
+                    screened=research.screen(e,snap["stocks"],moves,mapping,q.rules) if q.rules else None,
+                    comparison=research.compare(root,e,q,snap["stocks"],mapping) if q.compare_days else None,
+                    flow=sector_flow.report(e,q,maps[dimensions.index(q.flow_kind)]) if q.flow_kind else None,
+                    timeline=timeline.page(e,q,mapping) if q.timeline else None,
+                    cycle=market_cycle.snapshot(e,q,snap) if q.cycle else None,
+                    cross=cross_day.cross(e,q,mapping,snap["stocks"]) if q.cross else None,
+                    trends=cross_day.trends(e,q.day) if q.effects else None,
+                    effects=lead_analysis.effects(e,q,snap["stocks"]) if q.effects else None,
+                    mainline=mainline.report(e,q,mapping,snap["stocks"]) if q.mainline else None,
+                    activity=activity.activity(e,q,mapping) if q.activity else None,
+                    prior_hot=activity.prior_hot(e,q,mapping,snap) if q.prior_hot else None,
+                    resonance=activity.resonance(mapping,moves,q.threshold,q.selected_code) if q.resonance else [],
+                    focus=sector_focus.focus(e,q,mapping,members) if q.focus and q.sector else None,
+                    rotation=insights.rotation(e,q,mapping) if q.rotation else None,
                     mood=insights.mood(e, q, snap, mapping) if q.sentiment else None,
                     momentum=insights.momentum(mapping,moves,q.threshold) if q.momentum else [])
 
@@ -304,6 +493,7 @@ class Plan(BaseModel):
     skip: bool = True
     repair: bool = False
     abnormal: bool = False
+    confirmed_only: bool = False
 
 
 job_lock = Lock()
@@ -346,10 +536,10 @@ def manage(action: Literal["pause", "resume", "cancel"]):
     return progress()
 
 
-def download(days, workers, repair=False, abnormal=False):
+def download(days, workers, repair=False, abnormal=False, confirmed_only=False):
     try:
         with writer_lock():
-            run_days(days, workers, repair, abnormal)
+            run_days(days, workers, repair, abnormal, confirmed_only)
     except Cancelled:
         with job_lock:
             job["results"].append([job["current"], "已取消", "已完成的分股文件保留，可重新提交"])
@@ -361,7 +551,7 @@ def download(days, workers, repair=False, abnormal=False):
             job.update(busy=False, current="", progress=0, phase="")
 
 
-def run_days(days, workers, repair, abnormal):
+def run_days(days, workers, repair, abnormal, confirmed_only):
     def notify(**info):
         with job_lock:
             job.update(info)
@@ -378,7 +568,7 @@ def run_days(days, workers, repair, abnormal):
             loader.control = control
             loader.notify = notify
             if repair:
-                missing = quality(day)["abnormal" if abnormal else "missing"]
+                missing = quality(day)["abnormal" if abnormal else "confirmed" if confirmed_only else "missing"]
                 control.checkpoint()
                 if not missing:
                     with job_lock:
@@ -403,9 +593,11 @@ def run_days(days, workers, repair, abnormal):
 @app.post("/api/download")
 def submit(plan: Plan):
     global control
+    if plan.confirmed_only and (not plan.repair or plan.abnormal):
+        raise HTTPException(400, "日线交叉校验仅适用于补缺")
     if plan.abnormal and not plan.repair:
         raise HTTPException(400, "异常重抓需要指定修复模式")
-    days = [d for d in sorted(set(plan.days)) if date(2020, 1, 1) <= d <= date.today() and d.weekday() < 5
+    days = [d for d in sorted(set(plan.days)) if date(2020, 1, 1) <= d <= date.today() and trading_days.session(d)
             and not (plan.skip and not plan.repair and (root / d.strftime("%Y%m%d") / "tick_data.parquet").is_file())]
     if not days:
         raise HTTPException(400, "没有待下载的交易日")
@@ -415,7 +607,7 @@ def submit(plan: Plan):
         control = DownloadControl()
         job.clear()
         job.update(busy=True, total=len(days), results=[], current="", progress=0, phase="排队中")
-        args = (days, plan.workers, True, plan.abnormal) if plan.repair else (days, plan.workers)
+        args = (days, plan.workers, True, plan.abnormal, plan.confirmed_only) if plan.repair else (days, plan.workers)
         Thread(target=download, args=args, daemon=True).start()
     return progress()
 

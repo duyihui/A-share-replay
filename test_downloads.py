@@ -29,6 +29,25 @@ class DownloadTests(TestCase):
             context.start()
             self.addCleanup(context.stop)
 
+    def test_daily_evidence(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIsNone(api.quality(self.day)["daily_count"])
+        db = self.root / "daily" / "bars.sqlite"
+        db.parent.mkdir()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE bars(code TEXT,day TEXT,vol REAL)")
+            conn.executemany("INSERT INTO bars VALUES(?,?,?)", [
+                ("000001",str(self.day),10), ("000002",str(self.day),0),
+                ("000002","2025-12-30",10), ("000003",str(self.day),15)])
+            conn.commit()
+        result = api.quality(self.day)
+        self.assertEqual(result["confirmed"], ["000001"])
+        self.assertEqual(result["unverified"], ["000002"])
+        self.assertEqual(result["outside"], ["000003"])
+        (self.tick/"000001.parquet").touch()
+        self.assertEqual(api.quality(self.day)["confirmed"], [])
+
     def test_pause_resume_cancel(self):
         api.manage("pause")
         finished = Event()

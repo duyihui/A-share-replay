@@ -1,7 +1,7 @@
 import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import { desk, watching } from "./desk";
-import { training, ledger, valueAccount } from "./training";
+import { challenge, training, ledger, valueAccount } from "./training";
 
 export const clock = (n: number) =>
   new Date(n * 1000).toISOString().slice(11, 19);
@@ -20,6 +20,13 @@ export interface Quote {
   pct_change: number;
   volume: number;
   speed: number;
+  amount?:number;
+  first?:number;
+  breaks?:number;
+  duration?:number;
+  earliest?:boolean;
+  lastBreak?:number;
+  sealed?:boolean;
   open_price: number;
   open_pct_change: number;
 }
@@ -42,12 +49,54 @@ export interface Mood {
     previous: { code: string; level: number; partial: boolean; pct: number | null; promoted: boolean }[];
     groups: { name: string; count: number; leader: string }[];
 }
+export interface SectorFocus {
+  kind:Kind;source:string;amount:number;pioneer:string|null;
+  curve:[number,number,number,number][];
+  phases:{at:number;label:string;gain:number;spread:number}[];
+}
+export interface Cycle {
+  times:number[];
+  lines:number[][][];
+  events:{at:number;label:string;share:number;delta:number}[][];
+  feedback:{day:string;coverage:number;rates:{day:string;up:number;total:number}[];
+    sample:{code:string;level:number;partial:boolean;promoted:boolean;pct:number|null;opening:number|null}[]}|null;
+}
+export type TimelineRow=[number,string,string,string,string,string];
+export const defaultRules = () => ({
+  low:3 as number|null, high:null as number|null, speed:null as number|null,
+  volume:null as number|null, keyword:"", exclude_st:true
+});
+export type FlowRow={name:string;buy:number;sell:number;count:number};
+export type Leadership = {name:string;prior:boolean;older:boolean;roles:{code:string;labels:string[];pct:number}[];events:(
+  {at:number;label:string} & ({kind:"领封";before:string[];after:string[];count:number}|{kind:"情绪";share:number;sector:number|null;edge:number|null;size:number})
+)[]}
 interface Frame {
+  flow?:{overview?:{times:number[];lines:{name:string;values:number[]}[];positive:number;negative:number;kind:Kind}} & ({message:string}|{at:number;kind:Kind;page:number;total:number;selected:FlowRow;points:[number,number,number][];rows:(FlowRow&{trend:number[]})[]});
+  screened?:{codes:string[];rows:[string,number,number|null,number][]};
+  comparison?:{day:string;total:number;up:number;down:number;scores:Record<string,number>}[];
+  timeline?:{total:number;page:number;rows:TimelineRow[];previous:number|null;counts:Record<string,number>};
+  cycle?:Cycle;
+  cross?:{kind:Kind;source:string;at:number;dates:string[];coverage:(number|null)[];rows:{name:string;values:(number|null)[];run:number;stage:string}[]}
+  trends?:{day:string;coverage:number;valid:boolean;classified:boolean;groups:Record<string,{n:number;mean:number|null;win:number|null}>}[]
+  effects?:{day:string;at:number;coverage:number;rows:{name:string;total:number;mean:number|null;median:number|null;win:number|null;samples:{code:string;pct:number}[]}[]}
+  mainline?:{linked?:Leadership|null;kind:Kind;source:string;at:number;total:number;excluded:number;breadth:number;sealed:number;touched:number;rows:{
+    name:string;size:number;up:number;edge:number;score:number;sealed:number;touched:number;start:number;phases:{at:number;label:string;count:number}[];windows:{minutes:number;end:number;status:string;n?:number;mean?:number|null;ratio?:number|null;score?:number|null}[];roles:{code:string;labels:string[];at:number|null;amount:number}[];pioneers:string[];followers:number;next_at:number|null
+  }[]}
+  activity?:{at:number;base:number;market:number;kind:Kind;source:string;points:number[];rows:{
+    name:string;amount:number;recent:number;delta:number|null;share:number;trend:(number|null)[]
+  }[]};
+  prior_hot?:{day:string;coverage:number;kind:Kind;source:string;rows:{
+    name:string;total:number;sample:{code:string;opening:number;pct:number;hit:boolean}[]
+  }[]};
+  resonance:{name:string;count:number;total:number;linked:boolean;leaders:[string,number][]}[];
+  affiliation?:{code:string;source:string;groups:Record<Kind,string[]>};
+  focus?:SectorFocus;
   watchlist: Record<string,[number,number]>;
   quotes?: Record<string,[number,number]>;
   second: number;
+  rotation?: {points:number[]; rows:{name:string;values:number[]}[];kind:Kind;source:string};
   mood?: Mood;
-  momentum: { name: string; speed: number; count: number; rising: number }[];
+  momentum: { name: string; speed: number; count: number; rising: number; breadth:number; strength:number }[];
   speed_percent: boolean;
   stats: Record<string, number>;
   leaders: Quote[];
@@ -59,6 +108,8 @@ interface Frame {
   rapid: Record<Kind, [string, string[]][]>;
 }
 export interface Tape {
+  close_source?:string;
+  bounds: [number, number] | null;
   boards: [number, "涨停" | "炸板" | "回封"][];
   times: number[];
   prices: number[];
@@ -101,7 +152,7 @@ export async function api(path: string, init?: RequestInit) {
   return res.json();
 }
 export const useReplay = defineStore("replay", () => {
-  const dates = ref<{ days: string[]; merged: string[]; today: string }>({
+  const dates = ref<{ days: string[]; merged: string[]; holidays?: string[]; today: string }>({
     days: [],
     merged: [],
     today: "",
@@ -127,13 +178,16 @@ export const useReplay = defineStore("replay", () => {
     minimum = ref(33900),
     full = ref(false),
     detail = ref(false);
+  const leadName = ref("");
   const section = ref("板块排行"),
     ticks = ref(false);
   const settings = reactive({
+    flow_limit:8,flow_kind:"industry" as Kind,flow_name:"",flow_search:"",flow_sort:"net",flow_page:0,
+    rules:defaultRules(),
     stockOrder: { key: "pct_change" as "stock_name" | "price" | "pct_change" | "speed" | "volume", ascending: false },
     sectorOrder: { key: "avg_pct_change" as keyof Sector, ascending: false },
     speed_percent: false,
-    source: "iwencai",
+    source: "checked",
     kind: "industry" as Kind,
     sector: "",
     count: 15,
@@ -147,6 +201,8 @@ export const useReplay = defineStore("replay", () => {
     extra_pause: [] as string[],
     rank_count: 20,
     axis: "auto",
+    event_filter:"重点",event_page:0,
+    resonance:false,
     threshold: 3,
     enableRise: true,
     enableFall: true,
@@ -200,7 +256,7 @@ export const useReplay = defineStore("replay", () => {
     stopped.value = "";
     playing.value = false;
     full.value = false;
-    target = Math.max(minimum.value, Math.min(t, seconds(end.value)));
+    target = Math.max(challenge.active?34200:minimum.value, Math.min(t, challenge.active?54000:seconds(end.value)));
     invalidate();
   }
   function step(delta: number) {
@@ -224,11 +280,11 @@ export const useReplay = defineStore("replay", () => {
       seek(from);
     }
     full.value = false;
-    if (target >= seconds(end.value)) seek(seconds(start.value));
+    if (target >= (challenge.active?54000:seconds(end.value))) seek(challenge.active?34200:seconds(start.value));
     stopped.value = "";
     anchor = performance.now();
     base = target;
-    playing.value = base < seconds(end.value);
+    playing.value = base < (challenge.active?54000:seconds(end.value));
     automatic = playing.value;
     acknowledged ??= base - 1;
   }
@@ -239,7 +295,10 @@ export const useReplay = defineStore("replay", () => {
   watch([start, end], () => {
     if (seconds(start.value) < seconds(end.value)) seek(seconds(start.value));
   });
-  watch([settings, section, watching, portfolio], () => {
+  const linkedSector=ref("");
+  watch([code,()=>desk.hideMarket,()=>desk.hideRanks],()=>{dirty=true;});
+  watch([day,()=>settings.kind,()=>settings.source,section],()=>leadName.value="");
+  watch([settings, leadName, section, watching, portfolio,()=>desk.showFlow,()=>desk.showOverview], () => {
     invalidate();
   });
   function connect() {
@@ -259,6 +318,7 @@ export const useReplay = defineStore("replay", () => {
       setTimeout(connect, 1500);
     };
     ws.onmessage = (ev) => {
+      if (ws.readyState !== 1) return;
       pending = false;
       if (sentVersion !== version) {
         update();
@@ -280,7 +340,7 @@ export const useReplay = defineStore("replay", () => {
       synced.value = true;
       const advance = playing.value && confirmed === 54000 && data.stop == null && training.enabled && training.auto;
       acknowledged = confirmed;
-      if (confirmed >= seconds(end.value)) playing.value = automatic = false;
+      if (confirmed >= (challenge.active?54000:seconds(end.value))) playing.value = automatic = false;
       if (!playing.value) target = confirmed;
       if (data.stop != null) {
         playing.value = false;
@@ -300,13 +360,29 @@ export const useReplay = defineStore("replay", () => {
       if (advance && nextDay.value) void advanceDay(true);
     };
   }
+  function eventQuery(){
+    const s=settings;
+    return {
+      day:day.value,second:now.value,kind:s.kind,source:s.source,limits:s.limits,
+      event_filter:s.event_filter,event_page:s.event_page,
+      window:Math.min(30,Math.max(1,Math.round(s.window||5))),
+      threshold:s.threshold>0?s.threshold:3,
+      rise:s.enableRise?s.rise||3:null,fall:s.enableFall?-(s.fall||3):null,
+      amount:s.enableAmount?s.amount||0:null
+    };
+  }
+  watch([day,section,()=>settings.event_filter,()=>settings.kind,()=>settings.source],()=>settings.event_page=0);
   function update() {
+    if (pending && socket?.readyState === 1 && performance.now() - lastSend > 30000) {
+      socket.close(4000, "行情请求超时");
+      return;
+    }
     if (preview.value !== undefined) return;
     const time = performance.now();
     if (playing.value) {
       let next = base + Math.floor(((time - anchor) * speed.value) / 1000);
       if (base < 46800 && next >= 41400) next += 46800 - Math.max(base, 41400);
-      target = Math.min(next, seconds(end.value));
+      target = Math.min(next, challenge.active?54000:seconds(end.value));
     }
     if (!stocks.value.length || pending || socket?.readyState !== 1) return;
     if (
@@ -316,11 +392,18 @@ export const useReplay = defineStore("replay", () => {
       return;
     const { stockOrder, sectorOrder, ...s } = settings;
     const sectorTable = section.value === "板块排行";
+    const showMarket=!desk.hideMarket && !challenge.active;
     socket.send(
       JSON.stringify({
         ...s,
+        ...eventQuery(),
         watch: watching.value,
         portfolio: portfolio.value ? portfolio.value.split(",") : [],
+        active_only: true,
+        selected_code: challenge.active?"":code.value,
+        stock_table: !challenge.active && (!desk.hideRanks || grid.value),
+        sector_table: showMarket && !s.sector && ["板块排行","热力图","板块热度"].includes(section.value),
+        sector: showMarket || grid.value ? s.sector : "",
         stock_sort: stockOrder.key,
         stock_asc: stockOrder.ascending,
         sector_sort: sectorTable ? sectorOrder.key : "avg_pct_change",
@@ -331,17 +414,27 @@ export const useReplay = defineStore("replay", () => {
           acknowledged !== undefined && target < acknowledged
             ? target
             : acknowledged,
-        extra_pause: automatic && s.pause ? s.extra_pause : [],
-        pause: automatic ? s.pause : "",
-        sentiment: section.value === "短线情绪",
-        momentum: section.value === "板块涨速",
-        rapid: section.value === "拉升板块",
+        extra_pause: !challenge.active && automatic && s.pause ? s.extra_pause : [],
+        pause: automatic && !challenge.active ? s.pause : "",
+        rules: showMarket && section.value==="条件选股" ? s.rules : null,
+        compare_days: showMarket && section.value==="多日对比",
+        flow_limit: desk.showOverview && !challenge.active ? s.flow_limit : 0,
+        flow_kind: (desk.showFlow||desk.showOverview) && !challenge.active ? s.flow_kind : null,
+        timeline: showMarket && section.value==="事件时间线",
+        cycle: showMarket && section.value==="情绪周期",
+        cross: showMarket && !s.sector && section.value==="跨日主线",
+        effects: showMarket && section.value==="赚钱效应",
+        lead_name: showMarket && section.value==="主线追踪" ? leadName.value : "",
+        mainline: showMarket && !s.sector && section.value==="主线追踪",
+        activity: showMarket && !s.sector && section.value==="成交占比",
+        prior_hot: showMarket && !s.sector && section.value==="昨日热点",
+        resonance: showMarket && !s.sector && (section.value==="板块涨速" || (section.value==="异动监控" && s.resonance && s.monitor)),
+        focus: showMarket && !!s.sector,
+        rotation: showMarket && section.value === "板块轮动",
+        sentiment: showMarket && section.value === "短线情绪",
+        momentum: showMarket && section.value === "板块涨速",
+        rapid: showMarket && section.value === "拉升板块",
         count: Math.min(50, Math.max(5, Math.round(s.count || 15))),
-        window: Math.min(30, Math.max(1, Math.round(s.window || 5))),
-        threshold: s.threshold || 3,
-        rise: s.enableRise ? s.rise || 3 : null,
-        fall: s.enableFall ? -(s.fall || 3) : null,
-        amount: s.enableAmount ? s.amount || 0 : null,
       }),
     );
     pending = true;
@@ -394,7 +487,7 @@ export const useReplay = defineStore("replay", () => {
     tapes.clear();
     automatic = false;
     day.value = value;
-    if (training.enabled && training.blind) now.value = 0;
+    if (challenge.active || (training.enabled && training.blind)) now.value = 0;
     acknowledged = undefined;
     clearEvents();
     invalidate();
@@ -412,7 +505,7 @@ export const useReplay = defineStore("replay", () => {
       stocks.value = data.stocks;
       minimum.value = Math.min(seconds(data.start), 34200);
       const at = !fresh && restoreDaily.value ? readPosition(value) : undefined;
-      seek(at ?? seconds(start.value));
+      seek(challenge.active?34200:at ?? seconds(start.value));
       if (at !== seconds(start.value)) restored.value = at;
     } catch (e) {
       if (request === dayRequest) error.value = String(e);
@@ -431,6 +524,7 @@ export const useReplay = defineStore("replay", () => {
     follow.value = false;
     wide.value = false;
   }
+  watch(grid,()=>{dirty=true;});
   const candidates = computed(() =>
     settings.sector
       ? [...(frame.value?.members ?? [])].sort(
@@ -587,7 +681,7 @@ export const useReplay = defineStore("replay", () => {
     refreshDates().catch((e) => (error.value = String(e)));
   }
   return {
-    synced, book, account, nextDay, advanceDay,
+    eventQuery, linkedSector, synced, book, account, nextDay, advanceDay,
     dates,
     restoreDaily,
     restored,
@@ -621,6 +715,7 @@ export const useReplay = defineStore("replay", () => {
     minimum,
     full,
     detail,
+    leadName,
     section,
     ticks,
     settings,

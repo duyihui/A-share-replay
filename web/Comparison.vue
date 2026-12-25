@@ -484,6 +484,7 @@ onUnmounted(() => observer.disconnect());
                 >{{ r.names[item.code] }}
               </button>
               <small>{{ item.code }}</small>
+              <button v-if="!item.status" class="link" @click.stop="r.select(item.code); r.seek(hoverTime); r.ticks=true">逐笔</button>
             </td>
             <td v-if="item.status" colspan="5">{{ item.status }}</td>
             <template v-else>

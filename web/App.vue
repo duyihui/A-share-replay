@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import DailyLibrary from "./DailyLibrary.vue";
+import GlobalFlow from "./GlobalFlow.vue";
+import SectorFlow from "./SectorFlow.vue";
 import Stock from "./Stock.vue";
 import Market from "./Market.vue";
 import Downloads from "./Downloads.vue";
 import Watchlist from "./Watchlist.vue";
 import Training from "./Training.vue";
-import { training } from "./training";
-import { desk, fields, labels, visible, defaults, restore, saveLayout, backup,
+import { training, challenge } from "./training";
+import { desk, spaces, space, setSpace, fields, labels, visible, defaults, restore, saveLayout, backup,
   drag, star, currentGroup, storageError, type Column } from "./desk";
 import { useReplay, color, clock, fmt, pct, seconds } from "./replay";
 import { useHoverHold, useRanking } from "./sort";
@@ -16,7 +18,30 @@ const r = useReplay(),
   library = ref(false),
   downloads = ref(false),
   config = ref(false);
+const version=ref("");
+onMounted(async()=>{
+  try {
+    const info=await fetch("/api/service");
+    if(info.ok) version.value=(await info.json()).version;
+  } catch { /* Older servers have no version endpoint. */ }
+});
+const address=location.host;
 const customize = ref(false), focus = ref(false), saved = ref(false);
+const side=computed(()=>desk.side && !desk.hideMarket && !r.wide);
+const ranks=computed(()=>!desk.hideRanks && !r.wide);
+const split=computed(()=>side.value || ranks.value);
+function switchSpace(i:number,reset=false){
+  setSpace(i,reset);
+  r.wide=false;
+  r.section=i===2?"异动监控":"板块排行";
+  s.sector="";
+}
+function openEvents(){
+  desk.hideMarket=false;
+  r.section="异动监控";
+  s.sector="";
+}
+if(space.value===2) r.section="异动监控";
 const tableWidth = computed(() => visible.value.reduce((n,k) => n+desk.widths[k], 40));
 function resize(e: PointerEvent, key?: Column) {
   const start = key ? desk.widths[key] : desk.split;
@@ -80,24 +105,31 @@ watch(
         : {};
   },
 );
+const movements = computed(() => {
+  const result = new Map<string,string>();
+  const prior = previous.value;
+  if (!held.value && Object.keys(prior).length) {
+    leaders.value.forEach(({stock_code:c}, i) => {
+      const d = prior[c] - i;
+      result.set(c, !(c in prior) ? "新" : d > 0 ? "↑"+d : d < 0 ? "↓"+(-d) : "");
+    });
+  }
+  return result;
+});
 function movement(c: string) {
-  if (held.value) return "";
-  if (!Object.keys(previous.value).length) return "";
-  if (!(c in previous.value)) return "新";
-  const d =
-    previous.value[c] -
-    (r.frame?.leaders.findIndex((x) => x.stock_code === c) ?? 0);
-  return d > 0 ? "↑" + d : d < 0 ? "↓" + -d : "";
+  return movements.value.get(c) ?? "";
 }
 const speeds = [1, 5, 10, 30, 60, 120, 300, 600];
 function shortcut(e: KeyboardEvent) {
   if (e.key === "Escape" && focus.value && !document.fullscreenElement) focus.value = false;
-  if (library.value || downloads.value || r.loading || !r.stocks.length ||
+  if (challenge.busy || library.value || downloads.value || r.loading || !r.stocks.length ||
       r.full || r.ticks || seconds(r.start) >= seconds(r.end) ||
       e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
       (e.target instanceof HTMLElement &&
         (e.target.isContentEditable || e.target.closest("input,select,textarea,summary,[role=dialog]")))) return;
-  if (e.code === "Space") {
+  if(!challenge.active && !e.repeat && /^Digit[1-4]$/.test(e.code) && !e.shiftKey){
+    switchSpace(Number(e.code.slice(-1))-1);
+  } else if (e.code === "Space") {
     if (e.target instanceof Element && e.target.closest("button,a")) return;
     if (!e.repeat) r.play();
   } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -112,9 +144,43 @@ onMounted(() => window.addEventListener("keydown", shortcut));
 onUnmounted(() => window.removeEventListener("keydown", shortcut));
 onMounted(() => document.addEventListener("fullscreenchange", fullscreenChanged));
 onUnmounted(() => document.removeEventListener("fullscreenchange", fullscreenChanged));
+async function blindNext(){
+  if(!r.nextDay) return;
+  challenge.busy=true;
+  await r.chooseDay(r.nextDay,true);
+  r.seek(34200);
+  if(r.names[challenge.symbol]) await r.select(challenge.symbol);
+  challenge.error=r.tape?"":"该日暂无该股行情";
+  challenge.busy=false;
+}
+function reveal(){
+  if(r.playing) r.play();
+  challenge.active=false;
+  training.auto=challenge.priorAuto;
+  const c=challenge.symbol;
+  if(c) alert([r.day,r.names[c],c].join(" · "));
+}
 r.init();
 </script>
 <template>
+  <main v-if="challenge.active">
+    <section class="panel controls">
+      <div class="row wrap">
+        <h2>随机盲盘 · 标的 A</h2><strong class="clock">{{ clock(r.now) }}</strong>
+        <button class="primary" :disabled="!r.synced || challenge.busy" @click="r.play()">{{ r.playing?"暂停":"播放" }}</button>
+        <select v-model="r.speed" aria-label="盲盘倍速"><option v-for="v in speeds" :value="v">{{ v }}×</option></select>
+        <button :disabled="!r.synced || challenge.busy" @click="r.seek(54000)">到收盘</button>
+        <button :disabled="challenge.busy || r.loading || r.playing || !r.nextDay || r.now!==54000" @click="blindNext">下一本地交易日</button>
+        <button class="right" :disabled="challenge.busy || r.loading" @click="reveal">结束并揭晓</button>
+      </div>
+      <input type="range" aria-label="盲盘进度" min="34200" max="54000" :value="r.now" :disabled="challenge.busy || r.loading" @change="r.seek(Number(($event.target as HTMLInputElement).value))" />
+      <small>独立账户 · 仅显示当前时刻前的成交 · 收盘后可跳到下一本地交易日，缺失日期会跳过。刷新将退出盲盘。</small>
+      <p v-if="challenge.error || r.error">{{ challenge.error || "当前行情不可用，请结束后重试" }}</p>
+    </section>
+    <Training v-show="!challenge.busy" />
+    <Stock v-if="!challenge.busy && !!challenge.symbol && r.now>=34200" />
+  </main>
+  <template v-else>
   <header v-show="!focus" class="app-header">
     <div class="row">
       <h1><i>▥</i> 复盘啦</h1>
@@ -165,10 +231,11 @@ r.init();
       <section v-if="customize" class="panel custom">
         <div class="row wrap">
           <h2>布局设置</h2>
+          <small>服务 {{ address }} · {{ version || "未识别版本，请使用新版启动器" }}</small>
           <label><input type="checkbox" v-model="desk.compact" />紧凑模式</label>
           <button class="right" @click="saveLayout(); saved=true">{{ saved ? "已保存" : "保存布局" }}</button>
           <button :disabled="!backup" @click="backup && restore(backup)">恢复已存布局</button>
-          <button @click="restore(defaults())">默认布局</button>
+          <button @click="switchSpace(space,true)">默认布局</button>
           <button @click="customize=false">完成</button>
         </div>
         <div class="row wrap">
@@ -184,6 +251,9 @@ r.init();
       </section>
       <section class="panel controls">
         <div class="row wrap">
+          <select aria-label="工作区" title="数字键 1–4 切换工作区" :value="space" @change="switchSpace(Number(($event.target as HTMLSelectElement).value))">
+            <option v-for="(label,i) in spaces" :key="label" :value="i">{{ label }}</option>
+          </select>
           <select
             aria-label="交易日期"
             :value="r.day"
@@ -235,13 +305,14 @@ r.init();
           <button v-if="focus" @click="immersive">退出全屏</button>
         </div>
         <div class="row wrap" v-if="config">
-          <small>空格 播放/暂停 · ← → 跳转 10 秒 · Shift + ← → 跳转 1 分钟 · ↑ ↓ 调整倍速</small>
+          <small>数字 1–4 切换工作区 · 空格 播放/暂停 · ← → 跳转 10 秒 · Shift + ← → 跳转 1 分钟 · ↑ ↓ 调整倍速</small>
           <label>开始 <input type="time" step="1" v-model="r.start" /></label
           ><label>结束 <input type="time" step="1" v-model="r.end" /></label>
           <label
             >映射
             <select v-model="s.source" @change="s.sector = ''">
-              <option value="iwencai">问财</option>
+              <option value="checked">问财（行业路径核对）</option>
+              <option value="iwencai">问财（原始）</option>
               <option value="eastmoney">东方财富</option>
             </select></label
           >
@@ -319,18 +390,28 @@ r.init();
             class="up"
             >请先开启对应异动监控</small
           >
-          <button v-if="r.stopped" class="link" @click="r.section = '异动监控'">
+          <button v-if="r.stopped" class="link" @click="openEvents">
             已暂停 · {{ r.stopped }}
           </button>
           <button
             v-if="r.log.length"
             class="right link"
-            @click="r.section = '异动监控'"
+            @click="openEvents"
           >
             异动记录 {{ fmt(r.log.length) }} 条 ›
           </button>
         </div>
-        <div class="metrics">
+        <div class="row wrap pane-tools">
+          <small>面板</small>
+          <button :aria-pressed="ranks" :class="{chosen:ranks}" @click="desk.hideRanks=ranks; r.wide=false">排行</button>
+          <button :aria-pressed="desk.showFlow" :class="{chosen:desk.showFlow}" @click="desk.showFlow=!desk.showFlow">{{desk.showFlow?"板块资金流":"＋ 板块资金流"}}</button>
+          <button :aria-pressed="desk.showOverview" :class="{chosen:desk.showOverview}" @click="desk.showOverview=!desk.showOverview">{{desk.showOverview?"全局资金流":"＋ 全局资金流"}}</button>
+          <button :aria-pressed="!desk.hideMarket" :class="{chosen:!desk.hideMarket}" @click="desk.hideMarket=!desk.hideMarket">市场分析</button>
+          <button :aria-pressed="!desk.hideStats" :class="{chosen:!desk.hideStats}" @click="desk.hideStats=!desk.hideStats">市场概览</button>
+          <button v-if="!desk.hideMarket" :aria-pressed="side" @click="desk.side=!side; r.wide=false">{{ side?"分析移到底部":"分析移到左侧" }}</button>
+          <small class="right">数字 1–4 切换工作区 · 自动记忆布局</small>
+        </div>
+        <div class="metrics" v-show="!desk.hideStats">
           <div v-for="[name, k, cls] in metrics">
             <small>{{ name }}</small><b :class="cls">{{
               r.frame ? fmt(r.frame.stats[k]) : "—"
@@ -339,14 +420,16 @@ r.init();
         </div>
       </section>
       <Training v-if="training.enabled" />
+      <GlobalFlow v-if="desk.showOverview && r.day" :key="r.day"/>
+      <SectorFlow v-if="desk.showFlow && r.day" :key="r.day"/>
       <Watchlist v-if="desk.showList" />
       <p v-if="r.loading">正在加载 {{ r.day }} 行情…</p>
       <p v-else-if="!r.day">暂无本地行情，请先下载数据。</p>
       <div
         class="workspace"
-        :style="r.wide ? { gridTemplateColumns: '1fr' } : { '--split': desk.split+'%' }"
+        :class="{side, single:!split}" :style="{ '--split':desk.split+'%' }"
       >
-        <section v-show="!r.wide" class="panel ranking">
+        <section v-show="ranks" class="panel ranking">
           <div class="row">
             <h2>个股排行</h2>
             <small v-if="held" class="held-label">已固定 {{ clock(held.at) }} · 移开鼠标恢复</small>
@@ -442,14 +525,15 @@ r.init();
             </table>
           </div>
         </section>
-        <div v-if="!r.wide" class="divider" role="separator" tabindex="0" aria-orientation="vertical"
-          aria-label="调整榜单宽度" :aria-valuenow="desk.split" aria-valuemin="26" aria-valuemax="58"
+        <div v-if="split" class="divider" role="separator" tabindex="0" aria-orientation="vertical"
+          :aria-label="side?'调整分析宽度':'调整榜单宽度'" :aria-valuenow="desk.split" aria-valuemin="26" aria-valuemax="58"
           @pointerdown.prevent="resize($event)" @dblclick="desk.split=34"
           @keydown.left.prevent.stop="desk.split=Math.max(26,desk.split-1)"
           @keydown.right.prevent.stop="desk.split=Math.min(58,desk.split+1)"></div>
         <Stock />
+        <Market v-show="!desk.hideMarket" />
       </div>
-      <Market />
     </template>
   </main>
+  </template>
 </template>

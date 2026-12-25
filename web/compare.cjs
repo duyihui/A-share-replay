@@ -37,7 +37,7 @@ const assert = require("node:assert/strict");
       if (!data[code])
         data[code] = await (
           await p.request.get(
-            "http://127.0.0.1:8510/api/day/2026-12-23/" + code,
+            (process.env.REPLAY_URL || "http://127.0.0.1:8511")+"/api/day/2026-12-23/" + code,
           )
         ).json();
       const t = data[code];
@@ -61,7 +61,7 @@ const assert = require("node:assert/strict");
     console.log("matched", ref, await rows.count());
   }
   try {
-    await p.goto("http://127.0.0.1:8510");
+    await p.goto(process.env.REPLAY_URL || "http://127.0.0.1:8511");
     await p.locator('select[aria-label="交易日期"]').selectOption("2026-12-23");
     await p.waitForSelector(".ranks tbody tr");
     await seek(37800);
